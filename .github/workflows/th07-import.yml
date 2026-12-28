@@ -1,0 +1,29 @@
+name: Publish the verified TH-07 commit
+on:
+  push:
+    branches: [th07-import-277e0c2]
+    paths: ['.github/workflows/th07-import.yml']
+permissions: {}
+jobs:
+  publish:
+    if: github.repository == 'wjmdd/wjm-space' && github.actor == 'wjmdd' && github.event.before == '1077fa6289e20a12684e733cfd7e805cab06e879'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check the expected base and fast-forward to the exact source commit
+        run: |
+          set -eu
+          base=4370964fe742e59c8b302ba6672d71cdf892543c
+          commit=277e0c20ce2ceed445c5217aca2181f22d7d8491
+          test "$(git rev-parse origin/main)" = "$base"
+          echo 'f42a1c35c086add234ff8ac39c5e83bf686e7fe7e5b18cd623e04fb2b15e8ef6  TH-07-source.bundle' | sha256sum --check
+          git bundle verify TH-07-source.bundle
+          git fetch ./TH-07-source.bundle main
+          test "$(git rev-parse FETCH_HEAD)" = "$commit"
+          test "$(git rev-parse FETCH_HEAD^)" = "$base"
+          git push origin "$commit:refs/heads/main"
