@@ -163,7 +163,7 @@ struct Frame {
   viewMatrix: mat4x4f,
   cameraPosition: vec3f,
   time: f32,
-  // x, y, width, height of the target in pixels.
+  // x = material LOD bias, y = gradient scale, zw = target size in pixels.
   viewport: vec4f,
   isOrthographic: f32,
   cameraNear: f32,
@@ -201,6 +201,65 @@ const rigidDepth = {
 
 function shadowMaterial(material, instanced) {
   return !instanced && material.userData.wgslWorld.rigidDepth ? rigidDepth : material;
+}
+
+// For opaque rigid panels only, depth depends on the indexed position
+// stream and the light-space transform. A translation of the floating
+// origin cancels between world and view. Compare to the last *draw*, not
+// last frame, so small changes cannot accumulate without a refresh.
+const casterView = new THREE.Matrix4();
+function sameRigidMap(slice, target, resolution, light, frame) {
+  const casters = slice.casters;
+  let cache = slice.rigidCache;
+  if (!cache) cache = slice.rigidCache = { records: [], projection: new THREE.Matrix4() };
+  const view = slice.camera.matrixWorldInverse;
+  const records = cache.records;
+  // At most 1/16 texel of light-space movement, including rotation across
+  // the whole caster. Limit the absolute depth error on long hull frusta.
+  const eps = Math.min(0.001, (slice.camera.right - slice.camera.left) / (resolution * 16));
+  let match = cache.target === target && cache.light === light && cache.frame === frame - 1 &&
+    cache.projection.equals(slice.projection) && records.length === casters.length;
+  cache.target = null;
+  if (!casters.length || casters.length > 512 || !(eps > 0)) return false;
+  for (let i = 0; i < casters.length; i++) {
+    const mesh = casters[i], material = mesh.material, geometry = mesh.geometry;
+    if (!mesh.isMesh || mesh.isSkinnedMesh || mesh.isInstancedMesh || mesh.morphTargetInfluences ||
+        mesh.onBeforeShadow !== THREE.Object3D.prototype.onBeforeShadow ||
+        !material.userData?.wgslWorld?.rigidDepth || geometry.isInstancedBufferGeometry ||
+        !geometry.boundingSphere || !geometry.attributes.position) return false;
+    const pos = geometry.attributes.position, index = geometry.index, dr = geometry.drawRange;
+    const v = pos.isInterleavedBufferAttribute ? pos.data : pos;
+    const record = records[i] ??= { view: new THREE.Matrix4() };
+    const cull = shadowCullMode(material);
+    if (match) {
+      casterView.multiplyMatrices(view, mesh.matrixWorld);
+      match = record.pos === v && record.version === v.version && record.index === index &&
+        record.ixVersion === index?.version && record.start === dr.start && record.count === dr.count && record.cull === cull;
+      const a = casterView.elements, b = record.view.elements, sphere = geometry.boundingSphere;
+      const r = sphere.radius + sphere.center.length();
+      for (let j = 0; j < 3 && match; j++) {
+        const shift = Math.abs(a[12+j] - b[12+j]);
+        const spin = Math.abs(a[j] - b[j]) + Math.abs(a[j+4] - b[j+4]) + Math.abs(a[j+8] - b[j+8]);
+        if (!(shift + r * spin <= eps)) match = false;
+      }
+    }
+  }
+  if (!match) {
+    records.length = casters.length;
+    for (let i = 0; i < casters.length; i++) {
+      const mesh = casters[i], g = mesh.geometry, r = records[i], p = g.attributes.position;
+      r.pos = p.isInterleavedBufferAttribute ? p.data : p;
+      r.version = r.pos.version; r.index = g.index; r.ixVersion = g.index?.version;
+      r.start = g.drawRange.start; r.count = g.drawRange.count;
+      r.cull = shadowCullMode(mesh.material);
+      r.view.multiplyMatrices(view, mesh.matrixWorld);
+    }
+    cache.projection.copy(slice.projection);
+    cache.light = light;
+  }
+  cache.target = target;
+  cache.frame = frame;
+  return match;
 }
 
 const shadowDepth = { format: SHADOW_FORMAT, sampleCount: 1 };
@@ -1174,23 +1233,27 @@ export class WgslWorldRenderer {
   // forest (at most 64 m), the landing pad and rounding at the limb.
   distantPipeline(own, mesh, camera, desc) {
     const variants = this.depthVariants?.get(own);
-    if ((!variants?.distant && !variants?.far) || !mesh.geometry.boundingSphere) return own;
+    if (!variants?.distant || !mesh.geometry.boundingSphere) return own;
+    const reach = desc.flightReach;
+    const orbital = reach && desc.orbitalLand;
+    const key = orbital ? 'orbital' : reach ? 'flightFar' : 'far';
     const sphere = _landBounds.copy(mesh.geometry.boundingSphere).applyMatrix4(mesh.matrixWorld);
     const margin = 128 + Math.abs(desc.uniforms.uLandingPad.value.w);
     if (sphere.center.applyMatrix4(camera.matrixWorldInverse).length() <=
-        desc.distantLand + sphere.radius + margin * mesh.matrixWorld.getMaxScaleOnAxis()) return own;
-    if (variants.distant) {
+        (reach || desc.distantLand) + sphere.radius + margin * mesh.matrixWorld.getMaxScaleOnAxis()) return own;
+    if (variants[key] === undefined) {
       // Do not block a flight or add another program to startup warmup.
       // While compiling, shade this tile with the complete original.
       const source = variants.distant;
-      variants.distant = null;
-      const fragment = { ...source.fragment, constants: { ...source.fragment.constants, distantLand: 1 } };
+      variants[key] = null;
+      const fragment = { ...source.fragment, constants: { ...source.fragment.constants,
+        distantLand: 1, ...(reach ? { flightLand: 1, orbitalLand: orbital ? 1 : 0 } : {}) } };
       this.device.createRenderPipelineAsync({ ...source, fragment }).then(
-        pipeline => { variants.far = pipeline; },
+        pipeline => { variants[key] = pipeline; },
         error => console.warn('Distant terrain unavailable', error),
       );
     }
-    return variants.far || own;
+    return variants[key] || own;
   }
 
   drawState(mesh, state, desc, group = null, temporal, camera) {
@@ -1392,6 +1455,14 @@ export class WgslWorldRenderer {
     f.set(view.elements, 16);
     f[32] = position.x; f[33] = position.y; f[34] = position.z;
     f[35] = this.time;
+    // Texture derivatives are measured in render pixels, even though SR will
+    // resolve onto the display lattice. Correct colour textures only. Preserve
+    // the normal, depth, alpha coverage and shadow footprints to avoid shimmer.
+    const sr = temporal && globalThis.wjm?.display?.state;
+    const ratio = sr?.quality && !sr.failed && width === sr.sceneWidth && height === sr.sceneHeight
+      ? Math.min(1, Math.max(0.5, width / sr.width)) : 1;
+    f[36] = Math.log2(ratio);
+    f[37] = ratio;
     f[38] = width; f[39] = height;
     f[40] = orthographic ? 1 : 0;
     f[41] = near; f[42] = far; f[43] = this.maxPointSize || 1;
@@ -1526,6 +1597,7 @@ export class WgslWorldRenderer {
     let materialCount = 0;
     const lists = { scene, camera, mask: camera.layers.mask, next: 'background',
       background: [], opaque: [], transparent: [], lights: [], shadowCandidates: [], materialObjects };
+    const shadowCards = globalThis.wjm?.flight && !globalThis.wjm?.display?.film;
     scene.traverseVisible(object => {
       if (object.material) materialObjects[materialCount++] = object;
       if (!object.layers.test(camera.layers)) {
@@ -1542,7 +1614,8 @@ export class WgslWorldRenderer {
         // (the shade of plants and the draw of those made of voxels have no list of their own)
         if (!object.userData.shadeOf && object.userData.vegetationKind !== 'voxels') this.vegetation.register(object);
       } else if (object.userData.shadeOf) return;
-      if ((object.castShadow || object.userData.cascadeCasterMin !== undefined) && object.isMesh) lists.shadowCandidates.push(object);
+      if ((object.castShadow || object.userData.cascadeCasterMin !== undefined) && object.isMesh &&
+          !(shadowCards && object.userData.leavesOf)) lists.shadowCandidates.push(object);
       if (object.isPoints && object.material?.userData?.wgslWorld?.pointSprites) this.maxPointSize ??= maxPointSize();
       collectColorDraws(lists, object, _frustum, this.stats);
     });
@@ -1640,8 +1713,18 @@ export class WgslWorldRenderer {
   }
 
   #renderShadow(scene, mainCamera, shadow, target, size, candidates, cascadeDraws = null, tiles = null) {
+    const wasComplete = !shadow.incomplete;
     shadow.incomplete = false;
     const casters = shadow.gather(candidates, tiles);
+    if (shadow.only || shadow === this.shadow.contact) {
+      const enabled = globalThis.wjm?.flight && !globalThis.wjm.display?.film;
+      const identity = shadow.only || this.shadow.contactLight;
+      if (enabled && wasComplete && sameRigidMap(shadow, target, size[0], identity, this.shadow.frame)) {
+        this.stats.shadowCasters += casters.length;
+        return;
+      }
+      if (!enabled || !wasComplete) shadow.rigidCache = null;
+    }
     const camera = shadow.camera;
     this.#writeFrame(this.shadowFrameBuffer, shadow.projection, camera.matrixWorldInverse, camera.position,
       size[0], size[1], true, camera.near, camera.far);
@@ -1995,8 +2078,12 @@ export class WgslWorldRenderer {
     // Terrain chunks share the material group, pipeline and temporal
     // variant for this pass. Keep per-chunk vertex bindings and history.
     let gridDraw = null, shadeRun = null, preparedMaterial;
-    const slots = phase === 'opaque' && !plants
-      && chunkSlots(ahead ? (this.aheadSlots ??= {}) : temporal ? (this.temporalSlots ??= {}) : this, objects, items);
+    const slots = plants && temporal && this.bundlePlants
+      ? chunkSlots(this.plantSlots ??= {}, objects, items, true)
+      : phase === 'transparent' && temporal && globalThis.wjm?.flight
+        ? chunkSlots(this.waterSlots ??= {}, objects, items)
+        : phase === 'opaque' && !plants
+          && chunkSlots(ahead ? (this.aheadSlots ??= {}) : temporal ? (this.temporalSlots ??= {}) : this, objects, items);
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       const slot = slots ? slots[i] : objects.count;
@@ -2014,7 +2101,10 @@ export class WgslWorldRenderer {
       const streamMask = temporal ? temporalStreams(mesh) : 0;
       const kind = temporal ? temporalKinds[streamMask] : 'color';
       const split = !mesh.isPoints && material.transparent === true && material.side === THREE.DoubleSide && material.forceSinglePass === false;
-      const grid = geometry.isStreamedGrid && desc.gridShadowViewOnly && phase === 'opaque'
+      // The visible ocean grid shares a material within this view. Keep
+      // independent slots for the transparent run, including mixed views.
+      const ocean = desc.temporalWater && phase === 'transparent' && temporal && globalThis.wjm?.flight;
+      const grid = geometry.isStreamedGrid && (ocean || desc.gridShadowViewOnly && phase === 'opaque')
         && !instanced && !group && !split && desc.bindingScope === 'pass'
         && mesh.onBeforeRender === THREE.Object3D.prototype.onBeforeRender
         && mesh.onBeforeShadow === THREE.Object3D.prototype.onBeforeShadow;
@@ -2026,10 +2116,10 @@ export class WgslWorldRenderer {
       const layout = this.vertexLayout(state, geometry, instanced, colorInstances, !!mesh.isPoints);
       const entry = this.drawState(mesh, state, desc, group, temporal, camera);
       const frontFace = phase === 'transparent' && mesh.matrixWorld.determinant() < 0 ? 'cw' : 'ccw';
-      const own = shared && gridDraw.key === layout.key ? gridDraw.pipeline
+      const own = shared && gridDraw.key === layout.key && gridDraw.frontFace === frontFace ? gridDraw.pipeline
         : this.pipeline(material, state, kind, colorTexture.format, depthTexture.format,
           instanced, layout, depthTexture.sampleCount, clipDepth, split ? DOUBLE_DRAW[0] : undefined, frontFace);
-      if (grid && !shared && own) gridDraw = { material, state, kind, key: layout.key, pipeline: own };
+      if (grid && !shared && own) gridDraw = { material, state, kind, key: layout.key, pipeline: own, frontFace };
       const first = ahead ? this.depthVariants?.get(own)?.depth
         : grid && desc.distantLand ? this.distantPipeline(own, mesh, camera, desc) : own;
       const second = split ? this.pipeline(material, state, kind, colorTexture.format, depthTexture.format,
@@ -2087,7 +2177,7 @@ export class WgslWorldRenderer {
       if (entry.materialGroup !== activeMaterial) pass.setBindGroup(2, activeMaterial = entry.materialGroup);
       if (state.deformationLayout) this.deformation.bind(pass, state, mesh, entry, this.passId, temporal, camera);
       if (first) {
-        if (coverage) crowns.push({ mesh, layout, entry, objectGroup, first: coverage.shade, slot: objects.count - 1 });
+        if (coverage) crowns.push({ mesh, layout, entry, objectGroup, first: coverage.shade, slot });
         const pipeline = coverage ? coverage.depth : first;
         if (pipeline !== activePipeline) pass.setPipeline(activePipeline = pipeline);
         this.#bindGeometry(pass, layout, mesh, instanced, group, entry, rigid?.get(mesh));

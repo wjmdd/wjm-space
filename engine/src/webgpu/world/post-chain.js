@@ -18,6 +18,7 @@ import { VoyageShellPassWebGPU } from '../post/voyage-shell-pass.js';
 import { EntryPlasmaPassWebGPU } from '../post/entry-plasma-pass.js';
 import { BloomPassWebGPU } from '../post/bloom-pass.js';
 import { GradePassWebGPU } from '../post/grade/grade-pass.js';
+import { NeuralLightPass } from '../post/grade/nr-light.js';
 import { FilmPassWebGPU } from '../post/film/film-pass.js';
 import { SMAAPassWebGPU } from '../post/smaa/smaa-pass.js';
 import { GlarePassWebGPU, GLARE_THRESHOLD } from '../post/glare/glare-pass.js';
@@ -233,6 +234,13 @@ export class WebGPUPostChain {
     if (this.smaa) this.smaa.enabled = !enabled;
   }
 
+  keepLighting(scene, output, shift, light) {
+    this.nrLight ??= new NeuralLightPass(this.renderer);
+    this.nrOutput ??= hdr('webgpu.post.nrLight',false);
+    return this.nrLight.render(scene,output,shift,this.nrOutput,light,this.renderer.toneMappingExposure,
+      this.grade.uniforms.uHighSun.value);
+  }
+
   resetHistory() {
     this.cloud?.resetHistory();
     this.glare?.resetMeter();
@@ -243,6 +251,8 @@ export class WebGPUPostChain {
     this.a.dispose();
     this.b.dispose();
     this.reconstructed.dispose();
+    this.nrLight?.dispose();
+    this.nrOutput?.dispose();
     this.display.dispose();
     this.smaaOutput?.dispose();
   }

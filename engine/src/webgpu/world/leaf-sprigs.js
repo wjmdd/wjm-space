@@ -148,12 +148,19 @@ export class LeafSprigs {
 
   /** Take the leaves out of a list of draws; the plants whose leaves this view may show. */
   take(items, projection, shadow) {
+    // Shadow-only leaf generations cover the same branches as the
+    // original cutout cards. In flight draw the latter in every slice.
+    // A negative y disables both the shrub and the tree card cutouts
+    // (a twig's extra metre is included), never the colour geometry.
+    const cards = shadow && globalThis.wjm?.flight && !globalThis.wjm?.display?.film;
     let plants = null, kept = 0, hung = null;
     for (const item of items) {
       const { userData: { leavesOf, leaves } } = item.mesh || item;
+      if (leavesOf && cards) continue;
       if (leavesOf) { if (!hung?.has(leavesOf)) { (hung ??= new Set()).add(leavesOf); leavesOf.items = []; } leavesOf.items.push(item); continue; }
       items[kept++] = item;
-      if (leaves) (plants ??= new Set()).add(leaves);
+      if (leaves && cards) leaves.port.uniforms.uLeafReach.value.y = -2;
+      else if (leaves) (plants ??= new Set()).add(leaves);
     }
     items.length = kept;
     if (!plants) return null;
@@ -208,7 +215,7 @@ export class LeafSprigs {
     const step = at.distanceTo(plant.eye);
     plant.eye.copy(at);
     // as far as it may get before the next answer is in
-    plant.eager = 4 + 12 * step;
+    plant.eager = globalThis.wjm?.flight && !globalThis.wjm?.display?.film ? 2 + 5 * step : 4 + 12 * step;
     if (step > LEAP) {
       plant.seen = null;
       plant.wait = 2;
@@ -298,6 +305,7 @@ export class LeafSprigs {
         if (finest !== plant.finest) plant.seen?.close.fill(LEAF_PLANTS);
         plant.finest = finest;
         plant.reach = (plant.tree ? leafSprigs.reach.tree : leafSprigs.reach[sprigs.kind]) * this.lens;
+        if (globalThis.wjm?.flight && !globalThis.wjm?.display?.film) plant.reach = Math.min(plant.reach, plant.tree ? 14 : 8);
         // a tree has a reach of its own for shadows, where a shrub has the width of the widest slice that shows its leaves
         limit.set(ready && plant.levels && !waits ? plant.reach : 0, plant.tree ? Math.min(plant.reach, leafSprigs.shade * this.lens) : leafSprigs.shadowSlice, sprigs.from, sprigs.from + sprigs.count * sprigs.corners);
         plant.out = limit.x > 0;

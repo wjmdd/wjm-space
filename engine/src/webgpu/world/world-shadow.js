@@ -141,6 +141,7 @@ class ShadowSlice {
   // replaced. Its draw list can otherwise pin an entire previous landing.
   releaseCasters() {
     this.casters.length = this.ground.length = this.terrainVersions.length = 0;
+    this.rigidCache = null;
   }
 
   /**
@@ -217,11 +218,23 @@ class ShadowSlice {
   // camera remain fixed. Retaining its depth for another 32 frames projects
   // an opaque island straight onto the new surface. Check only objects
   // that actually contributed to this cached terrain layer.
+  // Newly mapped terrain can morph on every tick during an approach.
+  // Coalesce dirty updates of the far slices, staggered across the flight.
+  // prepare() still handles jumps, camera motion and sun changes each frame.
+  dirtyFrame(frame) {
+    if (!this.subpixel || this.split < 1000 || this.incomplete) return true;
+    return this.terrainOnly ? (frame & 3) === 0 : (frame & 1) === 1;
+  }
+
   terrainChanged() {
     for (let i = 0; i < this.casters.length; i++) {
       const mesh = this.casters[i].mesh || this.casters[i];
-      if (!mesh.visible || !mesh.parent ||
-          mesh.geometry.attributes.aLodMorph?.version !== this.terrainVersions[i]) return true;
+      if (!mesh.visible || !mesh.parent) return true;
+      if (mesh.geometry.attributes.aLodMorph?.version === this.terrainVersions[i]) continue;
+      // lodPeak bounds the whole morph, including stitched tile edges.
+      // The 10 km layer has metre-scale texels. A subpixel adjustment
+      // to a tiny nearby patch is already covered by finer cascades.
+      if (!this.subpixel || !(mesh.userData.lodPeak <= 0.22 * this.texel)) return true;
     }
     return false;
   }
@@ -403,7 +416,7 @@ export class WorldShadow extends ShadowSlice {
     this.landSky?.dispose();
     this.casters.length = 0;
     this.cascades.length = this.formers.length = 0;
-    this.light = this.contact = this.hull = null;
+    this.light = this.contact = this.contactLight = this.hull = this.hullSlice = null;
   }
 
   allocate(width, height, layers) {
@@ -456,6 +469,7 @@ export class WorldShadow extends ShadowSlice {
     former.body = body; former.split = split; former.resolution = context.resolution;
     former.skip = slice.skip;
     former.lightLocal.copy(slice.lightLocal); former.upLocal.copy(slice.upLocal);
+    former.subpixel = slice.subpixel;
     former.weight = slice.weight; former.terrainOnly = slice.terrainOnly; former.outer = slice.outer; former.treeReach = slice.treeReach;
     former.fade = former.rush = 0; former.hurry = false;
     slice.due = this.frame + 4 * slice.period; slice.drawn = this.frame;
@@ -471,7 +485,8 @@ export class WorldShadow extends ShadowSlice {
   keepFormer(i, context, light, candidates, render) {
     const slice = this.cascades[i], former = this.formers[i];
     if (slice.fade >= 1 || !former?.body) return;
-    const changed = former.incomplete || this.frame >= former.due || (former.terrainOnly ? former.terrainChanged() : former.groundMoved());
+    const changed = former.incomplete || this.frame >= former.due ||
+      (former.dirtyFrame(this.frame) && (former.terrainOnly ? former.terrainChanged() : former.groundMoved()));
     if (!former.prepare(context, light, former.split, former.resolution, changed, true)) return;
     if (!changed && this.frame - former.drawn < 20) slice.hurry = true;
     former.drawn = this.frame; former.due = this.frame + 4 * former.period;
@@ -500,8 +515,34 @@ export class WorldShadow extends ShadowSlice {
       slice.outer = i > 0;
       slice.treeReach = context.treeReach || 0;
       slice.skip = context.hull;
-      const period = slice.period = slice.terrainOnly ? 32 : i > close ? 2 << i - close : 1;
+      // Allow a second frame on the same stable map during interactive
+      // flight. Movement, turns of the light, new geometry and dirty tiles
+      // still trigger immediate redraws in prepare() below.
+      const cadence = globalThis.wjm?.flight && !globalThis.wjm?.display?.film ? 2 : 1;
+      slice.subpixel = cadence > 1;
+      // The coarser maps span kilometres. They retain their independent
+      // motion and light deadlines even when periodic refresh is sparse.
+      const outerCadence = cadence > 1 ? 4 : 1;
+      const period = slice.period = slice.terrainOnly ? 32 : i > close ? (2 << i - close) * outerCadence : cadence;
       const split = slice.terrainOnly ? context.terrainRange : splits[i];
+      // Do not submit empty near-ground maps at altitude. Keep a generous
+      // allowance for trees and slopes. The next map still shadows the ship
+      // and its own contact map remains full resolution. Negative reach lets
+      // cascadeIndex() skip these layers without reallocating the array.
+      const lifted = cadence > 1 && i + 1 < splits.length &&
+        ((context.aboard && split <= 4) || context.clearance > (split <= 24 ? split + (slice.lifted ? 25 : 32)
+          : 2 * split + (slice.lifted ? 50 : 64)));
+      slice.lifted = lifted;
+      if (lifted) {
+        if (slice.body || slice.casters.length) slice.releaseCasters();
+        slice.body = null; slice.weight = 0; slice.fade = 1;
+        slice.split = -1; slice.texel = 0;
+        slice.stats.casters = slice.stats.culled = 0;
+        this.stats.cascades[i] = slice.stats;
+        const former = this.formers[i];
+        if (former?.body) { former.body = null; former.releaseCasters(); }
+        continue;
+      }
       if (i > close && !fresh && slice.weight) slice = this.turnOver(i, context, light, split, this.hullIndex + i - close);
       else { slice.fade = 1; if (this.formers[i]) this.formers[i].body = null; }
       slice.period = period;
@@ -509,7 +550,7 @@ export class WorldShadow extends ShadowSlice {
       // approaches the old fixed phase often redrew the 12 km map again
       // one frame later. Stagger initial deadlines; never extend a period.
       const refresh = fresh || !slice.weight || this.frame >= slice.due ||
-        (slice.terrainOnly ? slice.terrainChanged() : slice.groundMoved());
+        (slice.dirtyFrame(this.frame) && (slice.terrainOnly ? slice.terrainChanged() : slice.groundMoved()));
       slice.weight = slice.terrainOnly ? context.terrainWeight : 1;
       if (slice.prepare(context, light, split, resolution, refresh)) {
         const phase = (i - this.frame % period + period) % period;
@@ -525,6 +566,7 @@ export class WorldShadow extends ShadowSlice {
       this.formers[i]?.releaseCasters();
     }
     this.hull = null;
+    if (!context.hull) this.hullSlice?.releaseCasters();
     if (context.hull) {
       const slice = this.hull = this.hullSlice ??= new HullSlice();
       slice.place(light, context.hull, candidates);
@@ -536,6 +578,7 @@ export class WorldShadow extends ShadowSlice {
   drawContact(light, candidates, render) {
     const slice = this.contact ??= new ShadowSlice();
     slice.place(light);
+    this.contactLight = light;
     render(slice, this.targets[this.contactIndex], candidates);
     this.stats.contactCasters = slice.stats.casters;
   }
