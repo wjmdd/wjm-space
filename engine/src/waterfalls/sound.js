@@ -16,7 +16,17 @@ export class FallSound {
   }
 
   open(ctx, audio) {
-    const node = (make, values = {}) => { const n = ctx[make](); for (const k in values) n[k] instanceof AudioParam ? n[k].value = values[k] : n[k] = values[k]; return n; };
+    // The native audio host exposes parameters on each node but doesn't
+    // install a global AudioParam. Keep the live automation objects intact.
+    const node = (make, values = {}) => {
+      const n = ctx[make]();
+      for (const [key, value] of Object.entries(values)) {
+        const param = n[key];
+        if (typeof param?.setTargetAtTime === 'function') param.value = value;
+        else n[key] = value;
+      }
+      return n;
+    };
     this.out = node('createGain', { gain: 0 }); this.pan = node('createStereoPanner'); this.air = node('createBiquadFilter', { type: 'lowpass', frequency: 4000, Q: 0.3 }); this.hiss = node('createGain', { gain: 0.5 });
     this.roar = node('createGain', { gain: 1 });
     this.roar.connect(this.air);
