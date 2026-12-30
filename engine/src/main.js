@@ -50,6 +50,8 @@ import { landingDescentProgress, SHIP_LANDING_PROFILE,
   SkyDome, Ship, ShipWeapons, SHIP_FOREGROUND_LAYER,
   SHIP_INTERIOR_LAYER } from './effects.js';
 import { loadShipModel, loadShipProbes } from './halcyon/ship/model.js';
+import { makePanoramicCanopy } from './halcyon/ship/cockpit/panoramic.js';
+import { CANOPY_LAYER } from './render-layers.js';
 import { loadCabinProp } from './halcyon/ship/cabin-props.js';
 import { ShipAudio } from './halcyon/ship/ship-audio.js';
 import { ShipView, SHIP_WALK_EYE_HEIGHT, applyOpticalZoomFov } from './ship-view.js';
@@ -1634,6 +1636,8 @@ const ship = new Ship(scene, {
   radiance: sceneRadiance,
 });
 const shipView = new ShipView(ship, camera);
+const pilotCanopy = makePanoramicCanopy(ship,shipProbes);
+scene.add(pilotCanopy);
 const dispatchMarker = document.getElementById('dispatch-marker');
 const dispatchPoint = new THREE.Vector3();
 const berthMarker = document.getElementById('berth-marker');
@@ -2833,7 +2837,8 @@ const ui = new UI({
     }
     const reset = graphicsSettings.fsr !== saved.fsr || graphicsSettings.adaptive !== saved.adaptive
       || graphicsSettings.target !== saved.target;
-    const detailChanged = JSON.stringify(graphicsSettings.overrides) !== JSON.stringify(saved.overrides);
+    const detailChanged = JSON.stringify(graphicsSettings.overrides) !== JSON.stringify(saved.overrides)
+      || Boolean(QUALITY_PROFILE.flight) !== Boolean(globalThis.wjm?.flight && !globalThis.wjm?.display?.film);
     Object.assign(graphicsSettings, saved);
     if (detailChanged) {
       QUALITY_PROFILE = resolveQualityProfile(saved, gpuName, qualityDisplay);
@@ -4707,10 +4712,13 @@ shipView.pickParkedView = (from) => {
 function probeCanTripodLand(planet) {
   const now = performance.now();
   if (_landingProbeBody !== planet || _landingProbeAt < 0) _landingProbe = _landingProbePad = null;
+  // This search serves the hint only. The landing action performs its
+  // own complete evaluation at the pilot's current position and attitude.
+  const cruising = QUALITY_PROFILE.flight && nav.vel.lengthSq() > 100;
   if (!_landingProbe) {
     if (_landingProbeBody === planet
-      && now - _landingProbeAt < 180
-      && _landingProbePos.distanceToSquared(nav.pos) < 9) {
+      && now - _landingProbeAt < (cruising ? 270 : 180)
+      && _landingProbePos.distanceToSquared(nav.pos) < (cruising ? 81 : 9)) {
       return _landingProbeLandable;
     }
     _landingProbeAt = now;
@@ -4720,7 +4728,8 @@ function probeCanTripodLand(planet) {
   }
   // Broken ground takes ten or twenty milliseconds to search, and low over it
   // the ship asks again every few frames: the answer may come some frames later.
-  while (_landingProbe && performance.now() - now < 0.8) {
+  const sliceMs = cruising ? 0.28 : 0.8;
+  while (_landingProbe && performance.now() - now < sliceMs) {
     const { done, value: res } = _landingProbe.next();
     if (!done) continue;
     _landingProbe = null;
@@ -8265,6 +8274,13 @@ function ambience(dt = 1 / 60) {
   if (gradePass_?.uniforms.uDaylight) {
     gradePass_.uniforms.uDaylight.value = door * (dayPrint + orbitPrint * grounded);
     gradePass_.uniforms.uOrbit.value = door * orbitPrint * grounded;
+    // The landscape print follows altitude continuously through atmospheric
+    // flight. Do not apply it to station interiors or orbiting ships.
+    const landLight = !envUnderwater && nearest && outside === 'planet'
+      ? door * (1 - smoothstep(6500, 27000, nearestAlt)) * clamp(day * 1.8, 0, 1) : 0;
+    gradePass_.uniforms.uLandscape.value = landLight;
+    // Leave the low sun and its reflections alone at dawn and dusk.
+    gradePass_.uniforms.uHighSun.value = landLight * smoothstep(0.08, 0.30, lightingFrame.openSky?.sunMu ?? 0);
   }
   const deep = outside === 'planet' ? nearest?.bare?.deep ?? 0 : 0;
   const film = nodePipeline.windowExposure?.(dt, within ? { reference, deep, cabin: sceneRadiance.exposure, door, daylight: openAir,
@@ -8696,10 +8712,12 @@ function renderWorldFrame() {
     if (gradePass_) {
       gradePass_.enabled = (usePost && !QUALITY_LOW) || photoActive;
       gradePass_.uniforms.uTime.value = DEV_SERVER && devWaterWakeFixture?.held
-        ? devWaterWakeFixture.heldGradeTime : FREEZE ? 0 : clock.elapsedTime;
+        ? devWaterWakeFixture.heldGradeTime : FREEZE ? 0 : (nativeDisplay?.film?.seconds ?? clock.elapsedTime);
       if (photoActive) photoMode.applyGrade(gradePass_.uniforms);
     }
     rigidWorldObjects.set(ship.group, ship.foregroundOnly ? foregroundPass : nodePipeline.renderPass);
+    if (pilotCanopy.visible) rigidWorldObjects.set(pilotCanopy, foregroundPass);
+    else rigidWorldObjects.delete(pilotCanopy);
     for(const c of carriers)if(c.hull)rigidWorldObjects.set(c.hull.group,nodePipeline.renderPass);
     try {
       if (nearest?.isGasGiant && state === 'space' && !photoActive && !arrival && !riftRoute) {
@@ -8748,7 +8766,7 @@ function frame(rafTs) {
 }
 
 function updateFrame(rafTs) {
-  const shot = captureDriver?.manual ? captureDriver : null;
+  const shot = captureDriver?.manual ? captureDriver : nativeDisplay?.film;
   if (scenicVisit) {
     if (!scenicVisit.started && scenicVisit.anchor) {
       nav.pos.copy(scenicVisit.position);
@@ -8760,6 +8778,7 @@ function updateFrame(rafTs) {
   const frameCpuStart = performance.now();
   if (nodePipeline.world) nodePipeline.world.uploadBytes = 0;
   const realDt = shot ? shot.dt : clock.getDelta();
+  if (nativeDisplay?.film) clock.elapsedTime += realDt;
   // Paused: the full-page pause surface floats over a LIVE world. Simulation
   // time freezes (dt=0) but the render pipeline runs exactly as in play, so
   // clouds/bloom/engine glow stay alive behind the blur and nothing diverges
@@ -9347,8 +9366,15 @@ function updateFrame(rafTs) {
     ? clamp(-spaceCtl.travelVelocity.dot(spaceCtl.surfaceUp) * 1.8, 0, Math.max(0, nearestAlt * .55)) : 0;
   const groundLodCatchup = nearTerrain && nearest?.lod && nearestAlt - descentLead < 2500
     && nearest.lod.groundLodDeficit > 0;
+  const driving = QUALITY_PROFILE.flight && loadingCleared && !arrival
+    && nearTerrain && state === 'walk' && motorPool?.aboard;
   const terrainBuildMs=debugBuildBudgetMs || (!loadingCleared
     ? QUALITY_LOW ? 5.5 : parallelOpening ? 24 : 110
+    : driving ? (groundLodCatchup ? 1.7 : heavySurfaceBacklog ? 1.15 : 0.72)
+    // A smaller slice during travel keeps drawing and streaming interleaved.
+    // Allow the column under the vehicle to catch up before distant tiles.
+    : QUALITY_PROFILE.flight && !arrival && state === 'space' && nearTerrain
+      ? groundLodCatchup ? (nearest.lod.parallelSampling ? 3.6 : 5) : heavySurfaceBacklog ? 2.8 : 1.9
     // Prepared meshes need only bounds and publication. Leave room for
     // newly visible GPU buffers, instead of spending the old noise budget.
     : heavySurfaceBacklog && nearest.lod.parallelSampling ? (groundLodCatchup ? 6 : 4.2)
@@ -9357,9 +9383,9 @@ function updateFrame(rafTs) {
   const waterBuildMs=nearest?.nearWaterPatch?.preferredBudget(nav.pos.distanceTo(nearest.posUniv)-nearest.seaRadius,dt)||0;
   // Share the existing surface allowance with the two scan producers.
   // Reserve only active rings. Spare time flows forward to live work.
-  const floor = PLANT_STREAM_FLOOR_MS;
+  const floor = driving ? .16 : PLANT_STREAM_FLOOR_MS;
   const farMs = FARFLORA ? farFlora.streamBudgetMs : 0;
-  sceneBuildBudget.begin(terrainBuildMs + waterBuildMs + scatter.streamBudgetMs + farMs, {
+  sceneBuildBudget.begin(terrainBuildMs + waterBuildMs + (driving ? 1.35 : scatter.streamBudgetMs + farMs), {
     terrain: terrainBuildMs, near: floor, far: FARFLORA ? floor : 0,
     rocks: rockField.planet ? floor : 0, plants: plantField.planet ? floor : 0,
   });
@@ -9463,7 +9489,7 @@ function updateFrame(rafTs) {
     sceneBuildBudget.run('plants',plantField.streamBudgetMs,
       budget=>plantField.update(nearest?.type === 'artificialHabitat' ? null : nearest, _v, nearestAlt,
         budget), floor);
-    scatter.floor?.update(scatter, rockField, plantField, _v, nearestAlt);
+    scatter.floor?.update(scatter, rockField, plantField, _v, nearestAlt, driving);
     scatter.scrub?.update(scatter, rockField, _v, nearestAlt);
   } else {
     if (scatter.planet) scatter.clear();
@@ -9724,6 +9750,11 @@ function updateFrame(rafTs) {
       sunCascades.origin = nav.pos;
       sunCascades.body = nearest;
       sunCascades.hull = ship.group;
+      // The cascades use distance to the floating origin. During flight
+      // bound the empty neighbourhood by the nearer of solid land and sea.
+      sunCascades.aboard = state === 'walk' && Boolean(motorPool?.aboard);
+      sunCascades.clearance = state === 'space' && Number.isFinite(shadowClearance)
+        ? Math.max(0, shadowClearance) : 0;
       sunCascades.blend = shadowBlend;
       const elevation = _v.copy(nav.pos).sub(nearest.posUniv).normalize().dot(sunDirCam);
       sunCascades.treeReach = 45 / Math.max(0.025, elevation);
@@ -10426,7 +10457,8 @@ function updateFrame(rafTs) {
   if (ship.foregroundOnly && (aboardOnPad || (state === 'walk' || !shipView.isCockpit())
     && (ship.landingPose ? !ship.hoverMode : state === 'space' && nearestAlt < 160))) shadowOnlyLayers.mask |= ship.group.layers.mask;
   scene.userData.shadowLayers = shadowOnlyLayers;
-  foregroundPass.enabled = ship.foregroundOnly || washInFront || surfaceWeapons.rig.visible || !!skydiveCtl.rig?.root.visible;
+  const filmPilot = !!nativeDisplay?.film?.pilot;
+  foregroundPass.enabled = filmPilot || ship.foregroundOnly || washInFront || surfaceWeapons.rig.visible || !!skydiveCtl.rig?.root.visible;
   // During scripted surface manoeuvres (recall fly-in, landing, liftoff, hover
   // departure) keep the ship on ForegroundPass AFTER LiteCloudPass so clouds
   // never paste over the moving hull, while retaining the opaque scene depth
@@ -10455,7 +10487,15 @@ function updateFrame(rafTs) {
   const canopyStandIn = ship.mats?.glassCoat?.userData.glassInterior;
   if (canopyStandIn) canopyStandIn.value = !ship.foregroundOnly || insideView ? 0 : 1 - canopyReveal;
   ship.setCanopyBehindDrawn?.(!ship.foregroundOnly || needsForegroundInterior);
-  const foregroundLayers = needsForegroundInterior
+  // Only the settled seat looks out through the panoramic canopy. The
+  // exterior, walkable cabin, carrier and photo rigs keep their own layers.
+  const pilot = filmPilot || ship.foregroundOnly && shipView.isCockpit() && !carrier?.active
+    && !ship.debugHidden && !photoMode.active && !tracking && !explorerObserver
+    && shipView.viewBlend >= 1 && shipView.parkedCamBlend >= 1
+    && ['space','warp','landed','takeoff','landing'].includes(state);
+  shipView.panoramic = pilotCanopy.visible = !!pilot;
+  if (pilot) pilotCanopy.updatePose(camera,filmPilot ? camera.quaternion : undefined);
+  const foregroundLayers = pilot ? [CANOPY_LAYER] : needsForegroundInterior
     ? [SHIP_FOREGROUND_LAYER, SHIP_INTERIOR_LAYER]
     : [SHIP_FOREGROUND_LAYER];
   if (!explorerObserver && !photoMode.active && surfaceWeapons.rig.visible) foregroundLayers.push(WEAPON_FOREGROUND_LAYER);
@@ -10499,7 +10539,7 @@ function updateFrame(rafTs) {
   if (!FREEZE && !photoMode.active && !(DEV_SERVER && devWaterWakeFixture?.held)) tickShaders(dt);
   // Capture owns admission. Finish any missing geometry before the one
   // presentation that may advance temporal histories for this tick.
-  if (shot) return;
+  if (captureDriver?.manual) return;
   if (QUALITY_LOW && !surfacePipelinesReady
     && performance.now() - startupWarmStartedAt >= STARTUP_SHADER_BUDGET_MS) {
     releaseStartupPrewarm('low-tier startup deadline exceeded');
@@ -10521,6 +10561,7 @@ function updateFrame(rafTs) {
         finishSurfaceBootstrap();
       });
     } else if (!nodePipeline.framePacer?.canSubmit || nodePipeline.framePacer.canSubmit()) {
+      if (loadingCleared && !arrival && !paused) window.wjm?.display?.prepareFlight?.();
       worldRendered = frameGpuTimer.measure(() => renderWorldFrame(), {
         skip: Boolean(nodePipeline.profiler),
       });

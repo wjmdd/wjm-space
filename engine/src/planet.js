@@ -1748,13 +1748,14 @@ export class Planet extends TerrainHeightField {
     this.terrainMaterial.userData.wgslWorld?.pages?.update(focused ? camLocal : null, this.lod.motion);
     this.terrainMaterial.userData.wgslWorld?.ground?.update(camLocal, this.lod, focused, this.lod.startupPriority ? 24 : 8);
     this.lod.focused = focused;
-    this.lod.update(camLocal, dt);
+    const flight = globalThis.wjm?.flight && !globalThis.wjm.display?.film;
+    this.lod.updateForView(camLocal, dt, flight);
     if (this.waterLod) {
       this.waterLod.focused = focused;
       this.waterLod.motion = this.lod.motion;
       this.waterLod.viewForward.copy(this.lod.viewForward);
       this.waterLod.viewCone = this.lod.viewCone;
-      this.waterLod.update(camLocal, dt);
+      this.waterLod.updateForView(camLocal, dt, flight);
       if(this.nearWaterPatch) {
         const patch=this.nearWaterPatch;
         if(buildBudget&&focused)buildBudget.run('water',patch.preferredBudget(camLocal.length()-this.seaRadius,dt),

@@ -19,3 +19,5 @@ export const SKYDIVE_RIG_LAYER = 8;
 // What of the walker's own body the eye is inside of: it is not drawn, and has
 // its shadow on the ground (scene.userData.shadowLayers).
 export const BODY_SHADE_LAYER = 9;
+// Separate from the hangar / walkable cabin and its physical consoles.
+export const CANOPY_LAYER = 10;

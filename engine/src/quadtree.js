@@ -539,6 +539,32 @@ export class ChunkedLOD {
     return direction.dot(node.centerDir) < threshold;
   }
 
+  // The visible tiles and morphs stay valid for small sub-cell movements.
+  // Keep streaming the build queue, climate, shadows and water every frame.
+  // This only coalesces neighbouring hierarchy walks. Preserve elapsed
+  // seconds so LOD transitions complete at their original speed.
+  updateForView(camLocal, dt, flight) {
+    if (flight && this.focused && this.visible && !this.startupPriority &&
+        !this.edgeChanges.size && this._cameraClearance < 12000 && dt > 0) {
+      const water = !!this.planet.depthField;
+      const step = Math.min(22, Math.max(water ? 2 : 1.55, this._cameraClearance*.13)) / (1 + 4*this.opticalZoom);
+      const elapsed = (this.carriedTime || 0) + dt;
+      const limit = this.groundLodDeficit > 0 ? .068 : water ? .14 : .102;
+      if (this.walkDirection && elapsed < limit && camLocal.distanceToSquared(this.camLocal) < step*step &&
+          Math.abs(this.walkCone-this.viewCone) < .002 && this.walkDirection.distanceToSquared(this.viewForward) < .0019) {
+        this.carriedTime = elapsed;
+        return;
+      }
+      (this.walkDirection ??= new THREE.Vector3()).copy(this.viewForward);
+      this.walkCone = this.viewCone;
+    } else {
+      this.walkDirection = null;
+    }
+    const elapsed = dt + (this.carriedTime || 0);
+    this.carriedTime = 0;
+    this.update(camLocal, elapsed);
+  }
+
   update(camLocal, dt = 0.016) {
     this.reliefSplits = 0;
     this.coldBudget = 2;

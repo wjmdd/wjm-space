@@ -1690,7 +1690,27 @@ export class ShipView {
     // gear would stand, a slipway reaching about a swimmer's depth of water.
     const afloat = Boolean(this.ship.afloat);
 
+    // The binary search revisits the same angles on every ground LOD
+    // refresh. Only the procedural height of an unchanged landform is
+    // fixed. Read the actual, potentially morphing mesh on every probe.
+    let terrain = this._rampTerrain;
+    if (afloat || !planet.landform) terrain = null;
+    else if (!terrain || terrain.land !== planet.landform || terrain.radius !== planet.R ||
+             terrain.frequency !== planet.fullMaxFreq || terrain.envelope !== envelope) {
+      terrain = { land: planet.landform, radius: planet.R, frequency: planet.fullMaxFreq,
+        envelope, angles: new Map() };
+    }
+    this._rampTerrain = terrain;
+
     const swingClear = (t) => {
+      let samples = terrain?.angles.get(t);
+      if (terrain && !samples) {
+        // A complete solve has at most 14 angles. Bound alternative
+        // paths as the visible ground refines or the hull moves.
+        if (terrain.angles.size >= 32) terrain.angles.clear();
+        samples = new Float64Array(4 * envelope.length);
+        terrain.angles.set(t, samples);
+      }
       const theta = clamp(t, 0, 1) * RAMP_MAX_SWING;
       const c = Math.cos(theta);
       const s = Math.sin(theta);
@@ -1705,7 +1725,18 @@ export class ShipView {
         _v.set(hingeX + pt.x, sy, sz).applyQuaternion(q).add(pad);
         const dist = _v.length();
         _v2.copy(_v).multiplyScalar(1 / Math.max(dist, 1));
-        let groundR = planet.surfaceRadius(_v2);
+        const k = 4 * i;
+        let groundR;
+        if (samples && samples[k] === _v2.x && samples[k + 1] === _v2.y &&
+            samples[k + 2] === _v2.z && samples[k + 3] > 0) {
+          groundR = samples[k + 3];
+        } else {
+          groundR = planet.surfaceRadius(_v2);
+          if (samples) {
+            samples[k] = _v2.x; samples[k + 1] = _v2.y; samples[k + 2] = _v2.z;
+            samples[k + 3] = groundR;
+          }
+        }
         if (hasRenderedRadius) {
           const meshR = lod.renderedRadiusAt(_v2);
           if (Number.isFinite(meshR) && meshR > groundR) groundR = meshR;

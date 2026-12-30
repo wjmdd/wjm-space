@@ -3,6 +3,15 @@ import { t } from './i18n/index.js';
 export const GRAPHICS_SETTINGS_KEY = 'deep-space.graphics.v1';
 export const GRAPHICS_SETTINGS_VERSION = 1;
 
+function graphicsKey() {
+  return globalThis.wjm?.qualityFirst ? 'wjm.rtx40.graphics.v1' : GRAPHICS_SETTINGS_KEY;
+}
+
+export function initialGraphics() {
+  return sanitizeGraphicsSettings(globalThis.wjm?.qualityFirst
+    ? { quality: 'ultra', fsr: 'native', adaptive: 'off', sharpness: 15 } : undefined);
+}
+
 export const QUALITY_PROFILES = Object.freeze({
   performance: Object.freeze({
     id: 'performance', liteClouds: Object.freeze({ scale: 0.34, steps: 56, maxPixels: 260000 }), get label() { return t('quality.performance'); }, dprMin: 0.85, dprTarget: 0.9, dprMax: 1.0,
@@ -52,6 +61,28 @@ export const QUALITY_PROFILES = Object.freeze({
     parallaxDistance: 15, analyticSkyFallback: false,
     spaceRadianceResolution: 1024, reflectionProbeResolution: 256,
   }),
+});
+
+// Retain the original presets for the standard build and any lower
+// detail groups explicitly selected in the dedicated image-quality build.
+const cinematicUltra = Object.freeze({
+  ...QUALITY_PROFILES.ultra,
+  liteClouds: Object.freeze({ scale: 0.5, steps: 128, maxPixels: 940000 }),
+  sunCascades: Object.freeze({ ...QUALITY_PROFILES.ultra.sunCascades, resolution: 2048, terrainRange: 15500 }),
+  indirectLight: Object.freeze({ stride: 1, taps: 10, traceSteps: 64 }),
+  terrainScreenError: 0.65,
+  gpuVegetation: Object.freeze({ ...QUALITY_PROFILES.ultra.gpuVegetation, treeReach: 4900, lodScale: 1.14 }),
+});
+
+// A flight profile keeps the same planting densities, material assets,
+// coverage, 128-step volume and water. Only the costs that can change
+// during play are adjusted. Capture and manual lower tiers remain available.
+const flightUltra = Object.freeze({
+  ...cinematicUltra,
+  sunCascades: QUALITY_PROFILES.high.sunCascades,
+  indirectLight: QUALITY_PROFILES.ultra.indirectLight,
+  terrainScreenError: 1.10,
+  gpuVegetation: Object.freeze({ ...cinematicUltra.gpuVegetation, lodScale: 0.97, variants: 2 }),
 });
 
 export const FSR_SCALES = Object.freeze({ auto: 1, native: 1, quality: 2 / 3, balanced: 1 / 1.7, performance: 0.5 });
@@ -157,8 +188,8 @@ export function initialScaleStage(settings, profile, pixels) {
 
 export function readGraphicsSettings(storage = globalThis.localStorage) {
   try {
-    const parsed = JSON.parse(storage?.getItem(GRAPHICS_SETTINGS_KEY) || 'null');
-    if (parsed?.version !== GRAPHICS_SETTINGS_VERSION) return sanitizeGraphicsSettings();
+    const parsed = JSON.parse(storage?.getItem(graphicsKey()) || 'null');
+    if (parsed?.version !== GRAPHICS_SETTINGS_VERSION) return initialGraphics();
     if (!parsed.detailVersion && parsed.overrides) {
       // The first menu stored each of these pairs as a single choice.
       const o = parsed.overrides;
@@ -167,13 +198,13 @@ export function readGraphicsSettings(storage = globalThis.localStorage) {
     }
     return sanitizeGraphicsSettings(parsed);
   } catch {
-    return sanitizeGraphicsSettings();
+    return initialGraphics();
   }
 }
 
 export function writeGraphicsSettings(settings, storage = globalThis.localStorage) {
   const value = sanitizeGraphicsSettings(settings);
-  storage?.setItem(GRAPHICS_SETTINGS_KEY, JSON.stringify(value));
+  storage?.setItem(graphicsKey(), JSON.stringify(value));
   return value;
 }
 
@@ -284,8 +315,11 @@ export function resolveQualityProfile(settings, gpuName = '', display = {}) {
   const { quality: requested, overrides } = sanitizeGraphicsSettings(settings);
   const automatic = requested === 'auto';
   const id = automatic ? chooseAutomaticQuality(gpuName, display) : requested;
-  const base = QUALITY_PROFILES[id];
-  const group = key => QUALITY_PROFILES[overrides[key]] ?? base;
+  const flight = Boolean(globalThis.wjm?.flight && !globalThis.wjm?.display?.film);
+  const tier = name => name !== 'ultra' ? QUALITY_PROFILES[name]
+    : flight ? flightUltra : globalThis.wjm?.qualityFirst ? cinematicUltra : QUALITY_PROFILES.ultra;
+  const base = tier(id);
+  const group = key => tier(overrides[key]) ?? base;
   const trees = group('trees'), grass = group('grass'), reach = group('reach');
   const clouds = group('clouds'), shadows = group('shadows'), range = group('shadowRange');
   const gi = group('lighting').indirectLight, ssr = group('reflections').indirectLight;
@@ -305,7 +339,7 @@ export function resolveQualityProfile(settings, gpuName = '', display = {}) {
     variants: group('lod').gpuVegetation.variants,
   });
   return Object.freeze({
-    ...base, requested, automatic, gpuVegetation,
+    ...base, requested, automatic, gpuVegetation, flight,
     grassRadius: reach.grassRadius, grassDensity: grass.grassDensity, treeDensity: trees.treeDensity,
     terrainScreenError: group('terrain').terrainScreenError,
     rockReach: { performance: 0.65, balanced: 1, high: 1.1, ultra: 1.2 }[group('rocks').id],
