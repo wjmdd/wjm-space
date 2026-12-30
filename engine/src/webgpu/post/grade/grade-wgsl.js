@@ -26,6 +26,9 @@ export const gradeUniformLayout = [
   ['uPhotoFade', 'f32'],
   ['uPrinted', 'f32'],
   ['uDetail', 'f32'],
+  ['uLandscape', 'f32'],
+  ['uHighSun', 'f32'],
+  ['uCinema', 'f32'],
 ];
 
 // What the grade adds to the picture's contrast unasked. A photographer's own
@@ -54,6 +57,9 @@ struct GradeUniforms {
   uPhotoFade: f32,
   uPrinted: f32,   // how much of the picture film-wgsl.js has printed already
   uDetail: f32,
+  uLandscape: f32,
+  uHighSun: f32,
+  uCinema: f32,
 }
 
 @group(0) @binding(0) var<uniform> U: GradeUniforms;
@@ -109,6 +115,26 @@ fn detailAt(uv: vec2f, rgb: vec3f, strength: f32) -> vec3f {
   return max(rgb+vec3f(lift),vec3f(0.0));
 }
 
+// Extract broad local relief without ringing the skyline. Work from the
+// ungraded source so the residual is zero for a uniform sky or fog bank.
+fn terrainRelief(uv: vec2f) -> f32 {
+  let k=vec3f(0.2126,0.7152,0.0722);
+  let center=dot(textureSampleLevel(tDiffuse,sDiffuse,uv,0.0).rgb,k);
+  let dims=vec2f(textureDimensions(tDiffuse,0));
+  let pixel=clamp(dims.y/1080.0,0.75,2.5)/dims;
+  let falloff=0.055+0.16*sqrt(max(center,0.0));
+  var sum=vec2f(0.0,1.0);
+  var ray=vec2f(2.8,0.0);
+  for(var i=0;i<8;i++){
+    let delta=dot(textureSampleLevel(tDiffuse,sDiffuse,uv+ray*pixel,0.0).rgb,k)-center;
+    let w=exp2(-2.2*delta*delta/(falloff*falloff));
+    sum+=vec2f(-delta,1.0)*w;
+    ray=vec2f(-ray.y,ray.x);
+    if(i==3){ray=vec2f(7.4,7.4);}
+  }
+  return clamp(sum.x/sum.y,-0.048,0.048);
+}
+
 @fragment fn fs(in: VsOut) -> @location(0) vec4f {
   let vUv = in.vUv;
   let c = vUv - 0.5;
@@ -117,7 +143,7 @@ fn detailAt(uv: vec2f, rgb: vec3f, strength: f32) -> vec3f {
   /* radial CA: displacement grows with r^2 so the centre is clean;
      skip the extra two fetches inside the sub-quarter-pixel core */
   var col: vec3f;
-  let shift = U.uAberration * (1.0 - 0.86*U.uDetail);
+  let shift = U.uAberration * (1.0 - 0.86*max(U.uDetail,U.uCinema));
   if (r2 < 0.09 || shift < 0.0001) {
     col = textureSampleLevel(tDiffuse, sDiffuse, vUv, 0.0).rgb;
   } else {
@@ -180,6 +206,29 @@ fn detailAt(uv: vec2f, rgb: vec3f, strength: f32) -> vec3f {
     let green = smoothstep(0.01, 0.22, col.g - max(col.r, col.b));
     let print = vec3f(y) + balance * mid + chroma * (0.99 - 0.21 * green);
     col = mix(col, print, U.uDaylight * raw);
+  }
+
+  if (U.uLandscape > 0.001) {
+    // A steeper midtone slope, with independent protection for deep
+    // shadows, snow, sunlit cloud tops and near-white water glints.
+    let y = saturate(dot(col,vec3f(0.2126,0.7152,0.0722)));
+    let toe = smoothstep(0.008,0.125,y);
+    let shoulder = 1.0-smoothstep(0.58,0.97,y);
+    // Preserve the lower part of the S-curve. Above middle grey, avoid
+    // compressing several stops of snowy slope into the same white band.
+    let bendDay = 1.0-0.78*U.uHighSun*smoothstep(0.42,0.73,y);
+    let shape = 0.91*y*(1.0-y)*(2.0*y-0.80)*toe*shoulder*bendDay;
+    let rolloff = 0.054*U.uHighSun*smoothstep(0.59,1.0,y);
+    let relief = terrainRelief(vUv)*smoothstep(0.025,0.15,y)*(1.0-smoothstep(0.78,0.99,y));
+    let newLuma = clamp(y+shape-rolloff+mix(0.66,0.18,U.uCinema)*relief,0.64*y,y+0.54*(1.0-y));
+    let printColor = col * (newLuma / max(y,0.0001));
+    let chroma = printColor - vec3f(newLuma);
+    let richness = 0.16*toe*shoulder*(1.0-smoothstep(0.12,0.46,length(chroma)));
+    let cool = vec3f(-0.062,0.005,0.098)*(1.0-smoothstep(0.12,0.46,y));
+    let warm = vec3f(0.044,0.004,-0.047)*smoothstep(0.32,0.68,y)*shoulder;
+    let landscape = printColor+chroma*richness+newLuma*(cool+warm);
+    col=mix(col,max(landscape,vec3f(0.0)),U.uLandscape);
+    luma=dot(col,vec3f(0.2126,0.7152,0.0722));
   }
 
   if (abs(U.uPhotoTemperature) + abs(U.uPhotoTint) + abs(U.uPhotoSaturation) + U.uPhotoMono + U.uPhotoFade > 0.0001) {

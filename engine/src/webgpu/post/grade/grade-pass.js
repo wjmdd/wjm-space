@@ -20,6 +20,9 @@ export function createGradeUniforms({ realistic = false } = {}) {
     uPhotoFade: { value: 0 },
     uPrinted: { value: 0 },
     uDetail: { value: 0 },
+    uLandscape: { value: 0 },
+    uHighSun: { value: 0 },
+    uCinema: { value: 0 },
   };
 }
 
