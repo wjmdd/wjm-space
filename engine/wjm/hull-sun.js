@@ -104,7 +104,7 @@ export class HullSun {
       hullSun:new T.Vector4(),hullPlanet:new T.Vector4(),hullFlux:new T.Vector4()};
   }
 
-  attach(material){
+  attach(material,coating=null){
     const world=material.userData.wgslWorld;
     if(!world)return;
     const layout=Object.keys(this.fields).map(k=>[k,'vec4f']);
@@ -130,14 +130,15 @@ export class HullSun {
       if (dot(directLight.direction,toStar) > 0.999) {
         directLight.color *= sunlit;
       }`);
-    code=replace(code,'RE_Indirect(irradiance, iblIrradiance, radiance,',bounce+'  RE_Indirect(irradiance, iblIrradiance, radiance,');
+    if(coating)code=replace(code,'var material: PhysicalMaterial;',coating.surface+'\n  var material: PhysicalMaterial;');
+    code=replace(code,'RE_Indirect(irradiance, iblIrradiance, radiance,',bounce+(coating?.reflection??'')+'  RE_Indirect(irradiance, iblIrradiance, radiance,');
     for(const [name,value] of Object.entries(this.fields))world.uniforms[name]={value};
     world.uniforms.hullMap={value:this.texture};
     Object.defineProperties(world,{
       layout:{value:[...world.layout,...layout]},
       textures:{value:[...world.textures,{binding:13,uniform:'hullMap',sampleType:'depth',sampler:{binding:14,compare:'less-equal'}}]}
     });
-    code=replace(code,'var outgoingLight = totalDiffuse + totalSpecular + totalEmissiveRadiance;',`
+    code=replace(code,'var outgoingLight = totalDiffuse + totalSpecular + totalEmissiveRadiance;',coating?.lighting??`
       // Two local visibility integrals soften light under overhangs and in
       // narrow slots. The sun itself uses dynamic occlusion, never baked light.
       let openSky = 0.58 + 0.24*aperture.x + 0.18*aperture.y;
@@ -210,7 +211,7 @@ export class HullSun {
     this.last.coverage=visible;this.last.planet=energy;
     const env=radiance.outdoorEnvironment||radiance.spaceEnvironment;
     for(const mat of this.materials)mat.envMap=env?.isPMREMTexture?env:null;
-    // Sub-texel angular tolerance, shared by all three material draws.
+    // Sub-texel angular tolerance, shared by all the hull's materials.
     if(this.direction.distanceToSquared(local)<4e-8)return;
     this.direction.copy(local);
     const z=this.z.copy(local).negate();

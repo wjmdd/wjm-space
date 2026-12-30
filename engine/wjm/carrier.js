@@ -498,10 +498,16 @@ export class Flagship {
       if(!secondary){
         for(const c of this.members)if(c!==this)c.draw(h,true);
       }
-      if(!this.inRange&&Number.isFinite(x+y))h.label(x,y,this.hull.name,km(Math.max(0,this.gap))+'  ·  '+(secondary?'[F9] 选中':this.approaching?'引导中':'[T] 靠近'),secondary?'#98afc8':'#9ef5e3');
+      if(!this.inRange&&Number.isFinite(x+y)){
+        h.c?.region?.(x-288,y-57,576,114);
+        h.label(x,y,this.hull.name,km(Math.max(0,this.gap))+'  ·  '+(secondary?'[F9] 选中':this.approaching?'引导中':'[T] 靠近'),secondary?'#98afc8':'#9ef5e3');
+        h.c?.endRegion?.();
+      }
       if(this.inRange&&!this.guidance)h.notice('[B]   登舰并驾驶'+this.hull.name,H-68,'#aaefec');
       if(this.guidance){
+        h.c?.region?.(cx-205,H-126,410,57);
         h.progress(cx-173,H-100,346,this.guidance.time/this.guidance.duration,'#9bf0dc');
+        h.c?.endRegion?.();
         h.notice('正在接近'+this.hull.name+'   ·   [T] 取消引导',H-60);
       }
       return;
@@ -512,21 +518,30 @@ export class Flagship {
     const hint=mode==='cruise'?'[G] 曲速     [J] 跳跃     [M] 星图     [B] 换乘小船     [V] 镜头':
       mode==='charge'?'[J] 取消充能':mode==='tunnel'?'正在通过跃迁航道':mode==='brake'?'等待曲速场消散':'[G] 退出曲速';
     h.text(hint,cx,H-40,16,'#d0e3ea','center');
+    h.c?.region?.(cx-275,H-146,550,112);
     if(mode!=='cruise'){
       h.progress(cx-188,H-80,376,drive.progress,mode==='charge'?gold:fg);
       h.text(status[mode]+(time>0?'     '+time.toFixed(1)+' s':''),cx,H-109,20,mode==='charge'?gold:fg,'center');
     }else{
       h.text('推力  '+Math.round(drive.throttle*100)+'%     ·     转弯半径  '+km(drive.radius),cx,H-80,16,fg,'center');
     }
+    h.c?.endRegion?.();
     const star=this.target;
     if(star){
       const name=star.name||star.id;
-      h.text('跳跃目标   /   '+name,W-53,h.perf?126:57,17,mode==='charge'?gold:fg,'right');
+      h.text('跳跃目标   /   '+name,W-53,Math.max(57,h.statsBottom+23),17,mode==='charge'?gold:fg,'right');
     }
-    if(this.course)h.text('自动对准   /   '+this.course.name+'    '+((this.arc||0)/RAD).toFixed(2)+'°',cx,H-119,18,fg,'center');
+    if(this.course){
+      h.c?.region?.(cx-389,H-163,778,85);
+      h.text('自动对准   /   '+this.course.name+'    '+((this.arc||0)/RAD).toFixed(2)+'°',cx,H-119,18,fg,'center',undefined,400,715);
+      h.c?.endRegion?.();
+    }
     if(this.mouse.lengthSq()>.005){
       const x=cx+this.mouse.x*78,y=cy-this.mouse.y*78;
+      const size=Math.max(110,Math.abs(x-cx)+28,Math.abs(y-cy)+28);
+      h.c?.region?.(cx-size,cy-size,2*size,2*size);
       h.bar(cx,cy,x,y,'rgba(154,231,245,.34)');h.ring(x,y,5,fg);
+      h.c?.endRegion?.();
     }
   }
 }

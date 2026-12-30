@@ -65,6 +65,53 @@ export function applyVisibility(model,archive){
   }
 }
 
+// Keep the original Blender base colour, packed normals and metal masks.
+// Separate polished high points from the darker coating in recessed panels.
+const titaniumFinish={
+  surface: /* wgsl */`
+    let visibility = dot(aperture,vec2f(0.66,0.34));
+    let cavity = 1.0-smoothstep(0.19,0.96,visibility);
+    let bevel = smoothstep(0.008,0.18,1.0-saturate(dot(nonPerturbedNormal,normal)));
+    let plated = smoothstep(0.45,0.87,metalnessFactor);
+    let cleanMetal = plated*(1.0-cavity);
+    let plateValue = dot(diffuseColor.rgb,vec3f(0.2126,0.7152,0.0722));
+    let alloy = smoothstep(0.052,0.36,plateValue);
+    let coat = mix(vec3f(0.74,0.88,1.08),vec3f(1.10,1.04,0.93),alloy);
+    let rolled = coat*(0.81+0.31*alloy+0.32*finish.x-0.21*finish.y);
+    diffuseColor = vec4f(diffuseColor.rgb*rolled,diffuseColor.a);
+    roughnessFactor = clamp(roughnessFactor - cleanMetal*(0.11+0.08*bevel)
+      + 0.13*cavity + 0.072*finish.x,0.185,0.78);
+    metalnessFactor = min(0.97,metalnessFactor+0.064*cleanMetal*bevel);
+  `,
+  reflection: /* wgsl */`
+    // Intersect the reflection ray with the live planet. The blue limb and
+    // sunlit crescent move across the plates as the vessel rolls.
+    let rho = max(0.001,U.hullPlanet.w);
+    let axis = dot(nadir,R);
+    let t = axis - sqrt(max(0.0,axis*axis+rho*rho-1.0));
+    let radiusDir = (R*t-nadir)/rho;
+    let phase = smoothstep(-0.24,0.89,dot(radiusDir,toStar));
+    let rim = 1.0-smoothstep(blur,0.20+blur,abs(axis-edge));
+    let ocean = mix(vec3f(0.22,0.46,0.80),vec3f(1.72,1.83,1.92),phase);
+    radiance += U.hullFlux.rgb * (disk*ocean + rim*vec3f(0.60,1.22,2.34))*cleanMetal;
+  `,
+  lighting: /* wgsl */`
+    let nSun = saturate(dot(geometryNormal,toStar));
+    let lit = sunlit*smoothstep(0.0,0.67,nSun);
+    let openSky = 0.58+0.24*aperture.x+0.18*aperture.y;
+    let occlusion = openSky*(1.0-0.40*cavity);
+    let key = vec3f(1.14,1.045,0.92)*(0.81+0.58*lit)*(1.0-0.34*cavity);
+    let ambient = reflectedLight.indirectDiffuse*occlusion*vec3f(0.66,0.72,0.83);
+    let base = reflectedLight.directDiffuse*key + ambient;
+    let direct = reflectedLight.directSpecular * key * (1.46+0.82*bevel);
+    let environment = reflectedLight.indirectSpecular*occlusion*occlusion*(0.56+0.38*cleanMetal);
+    let steel = direct + environment;
+    let peak = max(steel.r,max(steel.g,steel.b));
+    // Smooth shoulder only on specular energy. Never lift empty space.
+    var outgoingLight = base + steel/(1.0 + 0.16*max(0.0,peak-0.20)) + totalEmissiveRadiance;
+  `
+};
+
 function surface(bytes,index,shade,size=side){
   const stride=size===side?chain:4;
   const offset=index*stride;
@@ -81,10 +128,11 @@ function surface(bytes,index,shade,size=side){
   const material=new T.MeshStandardMaterial({
     name:'尘世级 / '+['Graphite','Titanium 0','Titanium 1'][index],
     map:albedo,normalMap:texture(normal,false,size),roughnessMap:metalRough,metalnessMap:metalRough,
-    roughness:.94,metalness:1,envMapIntensity:.25,vertexColors:true,
+    normalScale:new T.Vector2(1.32,1.32),
+    roughness:.94,metalness:1,envMapIntensity:.35,vertexColors:true,
   });
   webgpuPort('standard-material')?.(material,true);
-  shade.attach(material);
+  shade.attach(material,titaniumFinish);
   return material;
 }
 
