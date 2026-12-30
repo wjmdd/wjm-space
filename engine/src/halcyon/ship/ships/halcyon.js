@@ -16,7 +16,7 @@ const dims = {
   rampPortal: [[1.92, 0.0], [1.92, 2.03], [1.34, 2.40], [0, 2.45]],
   deckY: 0, cockpitFrontZ: -10.4, bulkheadZ: -4.85, holdStartZ: 5.4, holdEndZ: 15.15,
   stairBaseZ: -3.34, stairTopZ: -4.96,
-  seatZ: -7.10, seatY: 1.04, eyeY: 2.54, eyeZ: -7.42, nacX: 6.56,
+  seatZ: -7.10, seatY: 1.04, eyeY: 2.60, eyeZ: -7.96, nacX: 6.56,
 };
 
 const rooms = [
