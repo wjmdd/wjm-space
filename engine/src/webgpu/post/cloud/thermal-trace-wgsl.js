@@ -752,6 +752,10 @@ export function thermalMarchWGSL(deferred) {
     var pace = vec2f(0.0);
     var asked = -1.0e9;
     let compact = min(1.0, U.uShellDepth / 7000.0);
+    // Maintain the physical shell and shadow integration lengths. Short rays
+    // through a nearby bank retain extra density, even during fast flight.
+    let strideScale = select(max(1.0, U.uTraceSpacing), 1.0, TRACE_CLOUD_SHADOW);
+    var sampleScale = compact;
     let fine = TRACE_CLOUD_SHADOW;
     let course = U.uCloudMat * rd;
     // From where to where there was nothing in the last frame.
@@ -787,11 +791,12 @@ export function thermalMarchWGSL(deferred) {
         spacingCap = 69.0 + min(0.76 * pixelWidth, 820.0)
           + (1.0 - steep) * 290.0 * smoothstep(95000.0, 230000.0, span);
         let segment = min(cell, spacingCap);
-        interval = select(segment, min(295.0, 0.28 * cell), fine) * compact;
+        sampleScale = compact * mix(1.0, strideScale, smoothstep(90.0, 1500.0, t));
+        interval = select(segment, min(295.0, 0.28 * cell), fine) * sampleScale;
         dt = min(interval * onset, t1 - t);
         let seek = select(0.0, seen.y, t >= seen.x);
         if (t + 3.0 * interval < seek) {
-          t += skipAir(t, interval, seek - t, cell, spacingCap, compact);
+          t += skipAir(t, interval, seek - t, cell, spacingCap, sampleScale);
           known = t;
           retreat = t;
           continue;
@@ -804,7 +809,7 @@ export function thermalMarchWGSL(deferred) {
         ready = leap <= 0.0;
         if (!ready) {
           known = ts + leap;
-          t += skipAir(t, interval, leap + 0.5 * interval, cell, spacingCap, compact);
+          t += skipAir(t, interval, leap + 0.5 * interval, cell, spacingCap, sampleScale);
           retreat = t;
           clear = true;
           before = -1.0;
@@ -915,8 +920,8 @@ export function thermalMarchWGSL(deferred) {
         }
         last = vec2f(ts, around);
         if (stride > 1.99 * interval) {
-          retreat = t + skipAir(t, interval, empty, cell, spacingCap, compact);
-          t += skipAir(t, interval, stride, cell, spacingCap, compact);
+          retreat = t + skipAir(t, interval, empty, cell, spacingCap, sampleScale);
+          t += skipAir(t, interval, stride, cell, spacingCap, sampleScale);
           before = -1.0;
           continue;
         }

@@ -278,6 +278,7 @@ export class LiteCloudPassWebGPU {
       uStudyAxis: { value: new THREE.Vector3() },
       uIsolated: { value: 0 },
       uReference: { value: 0 },
+      uTraceSpacing: { value: 1 },
       uInspect: { value: 0 },
       uCloudTex: { value: null },
       uCloudMat: { value: new THREE.Matrix3() },
@@ -997,14 +998,23 @@ export class LiteCloudPassWebGPU {
     const pixels = readBuffer.width * readBuffer.height;
     // The native reconstruction already downsamples the main scene. Avoid
     // sending it a second low-resolution image of the most visible depth
-    // boundary in a mountain flight. Respect the cheaper presets and use
-    // a four-phase temporal grid when the input itself is wider than 2K.
+    // boundary in a mountain flight. Reserve a full grid up to 3440x1440
+    // when requested. Above the cap keep tracing every grid cell per frame.
     const nativeFine = this.volume && this.steps >= 96 && globalThis.wjm?.display?.state;
-    const cap = nativeFine ? Math.max(1580000, this.maxPixels) : this.maxPixels;
+    const full = !!(nativeFine && globalThis.wjm.fullClouds);
+    const film = full && globalThis.wjm.display.film;
+    const cap = film ? 3840 * 2160 : nativeFine ? Math.max(full ? 3440 * 1440 : 1580000, this.maxPixels) : this.maxPixels;
     const pixelCapScale = Math.sqrt(cap / Math.max(1, pixels));
-    const full = !!(nativeFine && globalThis.wjm?.fullClouds && pixelCapScale >= 0.67);
-    if (this.fullClouds !== full) {
+    const cinema = full && globalThis.wjm.cloudMode === 2 && this.temporalEnabled && this.captureMotion;
+    // Only thin new samples in a temporal flight. Keep reference, film and
+    // non-reprojected paths exact. The sky, depth and history stay independent.
+    const flight = !!(nativeFine && globalThis.wjm.flight && !globalThis.wjm.display.film &&
+      !full && this.temporalEnabled && this.captureMotion && !u.uReference.value);
+    u.uTraceSpacing.value = flight ? 3.95 : 1;
+    if (this.fullClouds !== full || this.cinemaClouds !== cinema || this.flightClouds !== flight) {
+      this.flightClouds = flight;
       this.fullClouds = full;
+      this.cinemaClouds = cinema;
       this.resetHistory();
     }
     const baseScale = full ? Math.min(1, pixelCapScale)
@@ -1021,11 +1031,22 @@ export class LiteCloudPassWebGPU {
       this.temporalEnabled && this.captureMotion && baseScale <= 0.55;
     const limit = linked && nativeFine.quality === 3 ? 1.2 : linked && nativeFine.quality === 2 ? 1.09 : 1;
     const budget = Math.max(baseScale / 1.2, this.scale / limit);
-    const scale = full ? baseScale : Math.min(limit > 1 ? budget : Math.max(this.scale, floor), pixelCapScale);
+    // The history and depth resolve retain the fine grid. Distribute the
+    // expensive density samples over four phases without shortening rays.
+    const regular = full ? baseScale * (cinema ? 0.80 : 1) : Math.min(limit > 1 ? budget : Math.max(this.scale, floor), pixelCapScale);
+    const flightScale = Math.min(Math.sqrt(300000 / Math.max(1, pixels)), Math.max(0.315, 252 / readBuffer.height));
+    // Preserve the history and depth grid while spacing fresh rays
+    // only for linked performance SR. Never exceed 2.4 history texels.
+    const fresh = linked && nativeFine.quality === 3
+      ? Math.max(flightScale / 1.2, Math.min(flightScale, Math.max(.285, 212 / readBuffer.height)))
+      : flightScale;
+    const scale = flight ? Math.min(regular, fresh) : regular;
     const width = Math.max(1, Math.round(readBuffer.width * scale));
     const height = Math.max(1, Math.round(readBuffer.height * scale));
-    const ratio = this.temporalEnabled && baseScale <= 0.55 ? 2 : 1;
-    const histScale = this.temporalEnabled ? Math.min(1, baseScale * ratio) : baseScale;
+    if(film)film.cloudGrid=[width,height,this.steps];
+    const ratio = this.temporalEnabled && (cinema || baseScale <= 0.55) ? 2 : 1;
+    const histScale = flight ? Math.min(baseScale * ratio, 2 * Math.min(regular, flightScale), 1)
+      : this.temporalEnabled && !cinema ? Math.min(1, baseScale * ratio) : baseScale;
     const histW = Math.max(1, Math.round(readBuffer.width * histScale));
     const histH = Math.max(1, Math.round(readBuffer.height * histScale));
     if (this.target.width !== width || this.target.height !== height) {
@@ -1059,16 +1080,16 @@ export class LiteCloudPassWebGPU {
     u.uOcclusionDepth.value = 0;
     u.tOcclusionDepth.value = null;
     const gap = u.uShellBase.value - u.uCameraLocal.value.length();
-    if (gap > 1 && !this.useLogDepth && this.camera.reversedDepth && this.camera.isPerspectiveCamera && sceneDepth) {
+    if ((gap > 1 || flight) && !this.useLogDepth && this.camera.reversedDepth && this.camera.isPerspectiveCamera && sceneDepth) {
       const depth = this.renderer.backend.get(sceneDepth)?.texture;
       const m = u.uInvProjection.value.elements;
       const z = gap * 0.98 / Math.hypot(1, Math.abs(m[0]) + Math.abs(m[8]), Math.abs(m[5]) + Math.abs(m[9]));
       const limit = -(z * m[15] + m[14]) / (z * m[11] + m[10]);
-      if (depth && limit > 0 && limit < 1) {
+      if (depth && (flight || limit > 0 && limit < 1)) {
         this.occlusion ??= new OcclusionDepth(device, 'cloud', 1);
         if (this.occlusion.build(encoder, depth)) {
           u.tOcclusionDepth.value = this.occlusion.texture;
-          u.uOcclusionDepth.value = limit;
+          u.uOcclusionDepth.value = gap > 1 && limit > 0 && limit < 1 ? limit : -1;
         }
       }
     }

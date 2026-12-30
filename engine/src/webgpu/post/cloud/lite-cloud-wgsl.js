@@ -208,7 +208,7 @@ export const cloudMarchTextures = {
 };
 
 export const thermalMarchLayout = [
-  ...cloudMarchUniformLayout, ...thermalLayout, ['uFillOrigins', 'mat3x3f'],
+  ...cloudMarchUniformLayout, ...thermalLayout, ['uFillOrigins', 'mat3x3f'], ['uTraceSpacing', 'f32'],
   ['uSolarFrame', 'mat3x3f'], ['uSolarOrigin', 'vec4f'],
 ];
 export const thermalMarchTextures = {
@@ -316,7 +316,8 @@ fn sunAt(p: vec3f, sunDirection: vec3f) -> vec3f {
 const CLOUD_DIFFUSE_GAIN: f32 = ${shaderFloat(CLOUD_DIFFUSE_GAIN)};
 const CLOUD_AMBIENT_GAIN: f32 = ${shaderFloat(CLOUD_AMBIENT_GAIN)};
 
-fn behindSurface(uv: vec2f, rd: vec3f, forward: f32, r0: f32) -> bool {
+fn opaqueReach(uv: vec2f, rd: vec3f, forward: f32, r0: f32) -> f32 {
+  if (U.uOcclusionDepth == 0.0) { return 1.0e12; }
   // Include the resolve's 3x3 neighbourhood, reconstruction, subpixel
   // sequence and the grazing filter. A single uncovered texel keeps the ray.
   let dims = vec2f(textureDimensions(tSceneDepth));
@@ -328,18 +329,18 @@ fn behindSurface(uv: vec2f, rd: vec3f, forward: f32, r0: f32) -> bool {
   for (var y = lo.y; y <= hi.y; y++) {
     for (var x = lo.x; x <= hi.x; x++) {
       let z = textureLoad(tOcclusionDepth, vec2i(x, y), 0).x;
-      if (z <= 0.0) { return false; }
+      if (z <= 0.0) { return 1.0e12; }
       minDepth = min(minDepth, z);
     }
   }
-  if (minDepth > U.uOcclusionDepth) { return true; }
+  if (U.uOcclusionDepth > 0.0 && minDepth > U.uOcclusionDepth) { return -1.0; }
   // A low hill may be farther away than the vertical gap and still
   // completely hide the deck. Bound the entire filter cone, including
   // jitter. Normalising a perspective ray (z = -1) cannot increase its
   // differential. Each world/local rotation preserves that bound.
   let slope = vec2f(U.uInvProjection[0][0], U.uInvProjection[1][1]);
   let spread = 2.0 * length((radius + 2.0) / dims * slope) + 0.0001;
-  if (forward <= spread) { return false; }
+  if (forward <= spread) { return 1.0e12; }
   let zFar = decodeLinearDepth(minDepth, U.uInvProjection, U.uCameraFar);
   let t = zFar / (forward - spread);
   let radial = dot(U.uCameraLocal / r0, rd) + spread;
@@ -347,7 +348,11 @@ fn behindSurface(uv: vec2f, rd: vec3f, forward: f32, r0: f32) -> bool {
   // The starting point is inside the base sphere, so convexity covers
   // all shorter rays. Retain a margin for float32 and grazing surfaces.
   let gap = U.uShellBase - r0;
-  return t * (radial + 0.5 * t / r0) < gap - max(4.0, 0.02 * gap);
+  if (gap > 1.0 && t * (radial + 0.5 * t / r0) < gap - max(4.0, 0.02 * gap)) { return -1.0; }
+  // Keep the original silhouette resolve and cut flags. Where a canopy
+  // covers the entire filter cone but its depth varies, the ray may still
+  // stop beyond its farthest point. Retain slack for lifted terrain.
+  return max(t, unliftedDistance(U.uCameraLocal, rd, t, U.uGroundR)) * 1.16 + 96.0;
 }
 
 // Where a ray ends for the clouds: at a mountainside that goes on all round the cell.
@@ -673,7 +678,8 @@ ${shade ? /* wgsl */`
   ${remote ? 'let hidden = textureLoad(rayNodes, vec2i(in.pos.xy), 0, 0).w < 0.0;' : shade ? /* wgsl */`
   let ray = textureLoad(rayNodes, vec2i(in.pos.xy), 0, 0);
   let hidden = ray.w < 0.0;` : /* wgsl */`
-  let hidden = U.uOcclusionDepth > 0.0 && behindSurface(rayUv, rd, -directionView.z, r0);`}
+  let cone = opaqueReach(rayUv, rd, -directionView.z, r0);
+  let hidden = cone < 0.0;`}
   if (hidden) { out.gAux.w = -1.0; }
   ${thermal && !remote ? 'let cut = cloudCut(rayUv, rd, -directionView.z);' : ''}
 
@@ -845,7 +851,10 @@ ${shade ? /* wgsl */`
   if (!hidden && t1 > t0) {`;
   const integrate = /* wgsl */`
     t1 = min(t1, t0 + 900000.0);
-    ${thermal ? 'if (cut > t0) { t1 = min(t1, cut); }' : ''}
+    // cloudCut reserves the reconstruction neighbourhood at every silhouette.
+    // If that whole cone hits terrain before the deck, its visible span is zero.
+    ${thermal ? 't1 = min(t1, max(t0, cut));' : ''}
+    ${trace ? 'if (U.uTraceSpacing > 1.0) { t1 = min(t1, max(t0, cone)); }' : ''}
     // A grazing ray can pass below the cloud base and re-enter the
     // deck beyond the horizon. Keep that second interval visible on
     // both sides of the crossing, without marching the empty gap.
@@ -1293,6 +1302,17 @@ ${thermal ? thermalMarchWGSL(trace) : /* wgsl */`
         let diffuseReturn = reuse * (1.0 - window) * smoothstep(0.30, 0.72, sunMuP);
         sun *= (1.0 - 1.10 * tuft) * (1.0 + slopeLight + exposureGain);
         ambient *= 1.0 + 0.48 * slopeLight + exposureGain * 0.47 + 0.18 * diffuseReturn;
+
+        if (${steps} >= 120) {
+          // Model the cooler, occluded underside of nearby dense daylight
+          // banks. Leave sunset light and the exposed silver lining intact.
+          let nearbyBank = (1.0 - orbital) * (1.0 - smoothstep(10500.0, 32000.0, ts))
+            * smoothstep(0.09, 0.32, sunMuP) * (1.0 - nightW);
+          let shelter = nearbyBank * smoothstep(0.04, 0.62, tau + d)
+            * (1.0 - window * smoothstep(0.08, 0.90, relH));
+          sun *= 1.0 - shelter * (0.22 + 0.24 * backlight);
+          ambient *= mix(vec3f(1.0), vec3f(0.72, 0.81, 0.94), shelter);
+        }
 
         if (nightW > 0.001 && (U.uMoonEnergy > 0.0001 || U.uNightSkyEnergy > 0.0001)) {
           let nearNightVis = mix(0.06, 1.0, 1.0 - smoothstep(42000.0, 185000.0, ts));
@@ -2174,7 +2194,15 @@ fn cloudRing(uv: vec2f, offset: vec2f) -> vec4f {
   // ambient sky, the solar disc and the light shafts independent.
   let energy = max(max(cloud.r,cloud.g),cloud.b) / max(0.16,1.0-cloud.a);
   let shoulder = max(energy - 1.35, 0.0);
-  let high = 1.0 - 0.38 * shoulder / (shoulder + 2.6);
+  let normalHigh = 1.0 - 0.38 * shoulder / (shoulder + 2.6);
+  // At low altitude the forward lobe can clip a whole bank to display
+  // white. Roll it off in linear light, leaving warm horizon light alone.
+  let towardSun = normalize(U.uSunDirection0);
+  let midday = smoothstep(0.11, 0.30, dot(U.uCameraLocal / r0, towardSun));
+  let belowDeck = 1.0 - smoothstep(U.uShellBase, U.uShellTop, r0);
+  let nearGlare = midday * belowDeck * smoothstep(0.50, 0.96, dot(rd, towardSun))
+    * smoothstep(0.18, 0.84, 1.0 - cloud.a);
+  let high = mix(normalHigh, 1.0 - 0.79 * shoulder / (shoulder + 1.90), nearGlare);
   let color = base.rgb * shade * mix(1.0, cloud.a, coverage) + cloud.rgb * (coverage*high);
   if (shaftMask <= 0.0) { return vec4f(max(color, vec3f(0.0)), base.a); }
   // Shafts use the current march grid, not the reprojected cloud grid.

@@ -210,7 +210,9 @@ export class CloudShade {
   // the highest clouds by a cell, or the eye has gone a good way across it.
   #span(chart) {
     const drift = 4000 * Math.max(this.rate.length(), 0.0005);
-    return clamp(Math.min(chart.cell / drift, 0.12 * shadeSide * chart.cell / Math.max(1, this.course.length())), 1, 6);
+    // At low angular speed the 6 s ceiling redraws almost identical maps.
+    // Preserve both drift limits, stale-chart handling and the crossfade.
+    return clamp(Math.min(chart.cell / drift, 0.12 * shadeSide * chart.cell / Math.max(1, this.course.length())), 1, this.flying ? 12 : 6);
   }
 
   // Draw the next few rows of the chart in work, and finish it.
@@ -279,6 +281,7 @@ export class CloudShade {
     Object.assign(this, { ground, inputs, field: uniforms });
     _sun.copy(star).applyMatrix3(deck).normalize();
     _eye.copy(eye).applyMatrix3(deck);
+    this.flying = Boolean(globalThis.wjm?.flight && !globalThis.wjm?.display?.film);
     const past = now - this.now, step = clamp(past, 0, 0.1);
     if (planet !== this.planet || _sun.distanceTo(this.star) > 0.02) this.clear();
     if (this.now < 0 || past > 2 || !this.charts.length) {
@@ -322,7 +325,7 @@ export class CloudShade {
 
     for (const chart of this.charts) if (chart.drawn && (!chart.ready || now >= chart.turned + chart.span - 0.5 * step)) this.#turn(chart);
     const missing = this.charts.filter(c => !c.ready).length, demand = this.charts.reduce((sum, c) => sum + shadeSide / this.#span(c), 0);
-    let left = Math.max(Math.ceil(1.35 * demand * step), !missing ? 0 : missing > 2 ? rush : hurry);
+    let left = Math.max(Math.ceil((this.flying && !missing ? 1.12 : 1.35) * demand * step), !missing ? 0 : missing > 2 ? rush : hurry);
     while (left > 0) {
       if (!this.job) {
         const age = c => c.stale ? 9 : (now - c.turned) / c.span;
