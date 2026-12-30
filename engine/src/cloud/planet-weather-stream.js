@@ -2,6 +2,20 @@
 // textures commit together; every renderer/gameplay consumer sees those bytes.
 import {PRODUCTION_PARAMETER_LAYERS,packProductionAcceleration,encodeCandidateEmptyRuns} from './production-bands.js';
 
+// The optional desktop kernel keeps both the phase and the committed
+// Float32 values identical to the portable implementation.
+export function mixForecast(out,first,second,count,mix,held,blend) {
+  const native=globalThis.wjm?.mixForecast;
+  if(native && out instanceof Float32Array && first instanceof Float32Array && second instanceof Float32Array &&
+      (!held || held instanceof Float32Array)) {
+    native(out, first, second, count, mix, held, blend);
+    return;
+  }
+  if(!held) {
+    for(let i=0;i<count;i++)out[i]=first[i]*(1-mix)+second[i]*mix;
+  } else for(let i=0;i<count;i++)out[i]=held[i]*(1-blend)+(first[i]*(1-mix)+second[i]*mix)*blend;
+}
+
 export class PlanetWeatherStream {
   constructor(planet) {
     this.planet=planet; this.frames=new Map(); this.pending=new Set();
@@ -163,19 +177,18 @@ export class PlanetWeatherStream {
     if(!held && !force && Math.abs(hours-this.lastUpdate)<1/300) return;
     this.lastUpdate=hours;
     const p=this.planet;
-    const carry=(value,key,i)=>held?held[key][i]*(1-blend)+value*blend:value;
     // Commit the micro-density phase with the same absolute-time transaction.
     // Read-only probes and CPU consumers need not wait for a render-loop tick
     // to receive the new family advection phase.
     if(p.volCloudMat?.uniforms.uCloudAdvectionPhase)
       p.volCloudMat.uniforms.uCloudAdvectionPhase.value=hours*p.weatherField.windRadiansPerHour;
     this.windData ||= new Float32Array(first.wind.length);
-    for(let i=0;i<this.windData.length;i++) this.windData[i]=carry(first.wind[i]*(1-mix)+second.wind[i]*mix,'wind',i);
+    mixForecast(this.windData,first.wind,second.wind,this.windData.length,mix,held?.wind,blend);
     p.weatherField.bindWind({width:first.width,height:first.height,data:this.windData,scale:1,hours});
     const bandData=p.cloudSpeciesTex?.image.data;
     if(bandData) {
       const length=p.cloudSpeciesTex.image.width*p.cloudSpeciesTex.image.height*4*PRODUCTION_PARAMETER_LAYERS;
-      for(let i=0;i<length;i++) bandData[i]=carry(first.bands[i]*(1-mix)+second.bands[i]*mix,'bands',i);
+      mixForecast(bandData,first.bands,second.bands,length,mix,held?.bands,blend);
       p.cloudSpeciesTex.needsUpdate=true;
       p.cloudSpeciesTex.userData.hours=hours;
     }
@@ -207,7 +220,7 @@ export class PlanetWeatherStream {
       const atlas=texture.userData.weatherAtlas;
       // The planet allocates both sides as float32 before the first upload.
       // Only the values change during publication, so GPU views stay valid.
-      for(let i=0;i<atlas.data.length;i++) atlas.data[i]=carry(first[key][i]*(1-mix)+second[key][i]*mix,key,i);
+      mixForecast(atlas.data,first[key],second[key],atlas.data.length,mix,held?.[key],blend);
       // The GPU's north-first texture and CPU's south-first atlas share values.
       for(let y=0;y<atlas.height;y++) texture.image.data.set(
         atlas.data.subarray(y*atlas.width*4,(y+1)*atlas.width*4),
