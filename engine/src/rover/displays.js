@@ -12,12 +12,14 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const CELL = 7, WIDE = 62, TALL = 62;      // the survey: metres a square, and squares: enough to fill the screen whichever way the nose points
 
 export class RoverDisplays {
-  constructor() {
-    this.canvas = document.createElement('canvas');
+  constructor(canvas = null) {
+    this.canvas = canvas ?? document.createElement('canvas');
     this.canvas.width = this.canvas.height = SIZE;
     this.g = this.canvas.getContext('2d');
     this.g.fillStyle = BACK;
     this.g.fillRect(0, 0, SIZE, SIZE);
+    // The atlas always has an opaque backing, including the gutters.
+    this.canvas.wjmOpaque = true;
     this.texture = new THREE.CanvasTexture(this.canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
     this.texture.flipY = false;
@@ -26,6 +28,7 @@ export class RoverDisplays {
     this.turn = 0;
     this.map = { row: 0, centre: [0, 0], ready: false, image: null, back: null };
     this.track = [];
+    this.offload = !canvas;
   }
 
   panel(name, draw) {
@@ -56,18 +59,97 @@ export class RoverDisplays {
    * ship { bearing (from the nose), distance } | null, radio (the set of src/radio.js while it is on),  at { x, z }, ground(x, z) for the survey.
    */
   update(dt, s) {
+    const parallel = this.offload && globalThis.wjm?.native && globalThis.wjm.flight &&
+      !globalThis.wjm.display?.film && typeof Worker !== 'undefined';
+    if (!this.worker && parallel) this.startInstruments();
+    else if (this.worker && !parallel) this.stopInstruments();
     this.wait -= dt;
     this.scan(s);
     if (this.wait > 0) return false;
     this.wait = .08;
+    if (this.worker) {
+      this.send(s);
+      if (this.worker) return false;
+    }
+    this.paint(s);
+    this.texture.needsUpdate = true;
+    return true;
+  }
+
+  startInstruments() {
+    try {
+      const worker = new Worker(new URL('./instruments-worker.js',import.meta.url), { type:'module' });
+      this.worker = worker;
+      worker.node?.unref?.();
+      this.revision = 0;
+      worker.onmessage = ({ data }) => {
+        if (worker !== this.worker) return;
+        this.pending = false;
+        if (data.revision !== this.revision) return;
+        this.spare = this.canvas.wjmPixels;
+        this.canvas.wjmPixels = data.pixels;
+        this.texture.needsUpdate = true;
+      };
+      worker.onmessageerror = worker.onerror = () => {
+        if (worker === this.worker) this.stopInstruments(true);
+      };
+    } catch { this.stopInstruments(true); }
+  }
+
+  stopInstruments(failed = false) {
+    if (failed) this.offload = false;
+    clearTimeout(this.idle);
+    this.idle = null;
+    this.worker?.terminate();
+    this.worker = null;
+    this.pending = false;
+    this.canvas.wjmPixels = this.spare = null;
+    this.sent = null;
+    this.map.ready = false;
+    this.map.samples = this.map.next = null;
+    this.turn = 0;
+    this.wait = 0;
+  }
+
+  send(s) {
+    // Coalesce slow frames instead of letting old speed readings queue.
+    if (this.pending) {
+      if (performance.now() - this.askedAt > 1500) this.stopInstruments(true);
+      return;
+    }
+    this.askedAt = performance.now();
+    if (this.idle?.refresh) this.idle.refresh();
+    else {
+      clearTimeout(this.idle);
+      this.idle = setTimeout(() => this.stopInstruments(), 30000);
+      this.idle.unref?.();
+    }
+    const {radio, ground, ...state} = s;
+    let station = null;
+    if (radio) {
+      const current = radio.getTrack();
+      station = { muted:radio.muted,playing:radio.isAudible(),bars:radio.getSpectrum(14),
+        track:current && {id:current.id,title:current.title,freq:current.freq},
+        length:radio.getDuration(), at:radio.getCurrentTime() };
+    }
+    const {map,track,spare,revision} = this;
+    const samples = map.ready && map.samples !== this.sent ? map.samples : null;
+    try {
+      this.worker.postMessage({state,station,samples,centre:map.ready ? map.centre : null,track,spare,revision},
+        spare ? [spare.buffer] : []);
+      this.spare = null;
+      this.pending = true;
+      if(samples) this.sent = samples;
+    } catch { this.stopInstruments(true); }
+  }
+
+  paint(s) {
     this.cluster(s);
     this.turn++;
     if (this.turn % 3 === 0) this.survey(s);
     // (music moves its bars at every look, a carrier does not)
     if (s.radio) this.music(s.radio); else if (this.turn % 6 === 1) this.radio(s);
     if (this.turn % 6 === 1) this.small(s);
-    this.texture.needsUpdate = true;
-    return true;
   }
 
   cluster(s) {
@@ -124,10 +206,19 @@ export class RoverDisplays {
     const [cx, cz] = map.centre;
     if (!map.ready || Math.hypot(s.at.x - cx, s.at.z - cz) > CELL * 5) {
       if (!map.next) { map.next = [Math.round(s.at.x / CELL) * CELL, Math.round(s.at.z / CELL) * CELL]; map.row = 0; map.fresh = new Float32Array(WIDE * TALL); map.drawn = -1; }
+      // Both grids snap to the same seven-metre lattice. Copy samples
+      // only from a finished grid in this exact patch coordinate frame.
+      const dx = (map.next[0] - cx) / CELL, dz = (map.next[1] - cz) / CELL;
+      const previous = map.ready && map.samples;
       for (let k = 0; k < 2 && map.row < TALL; k++, map.row++) {
-        for (let i = 0; i < WIDE; i++) map.fresh[map.row * WIDE + i] = s.ground(map.next[0] + (i - WIDE / 2) * CELL, map.next[1] + (map.row - TALL / 2) * CELL);
+        const oldRow = map.row + dz, z = map.next[1] + (map.row - TALL / 2) * CELL;
+        for (let i = 0; i < WIDE; i++) {
+          const oldColumn = i + dx;
+          map.fresh[map.row * WIDE + i] = previous && oldRow >= 0 && oldRow < TALL && oldColumn >= 0 && oldColumn < WIDE
+            ? previous[oldRow * WIDE + oldColumn] : s.ground(map.next[0] + (i - WIDE / 2) * CELL, z);
+        }
       }
-      if (map.row >= TALL && this.contours()) { [map.image, map.back] = [map.back, map.image]; map.centre = map.next; map.step = map.level; map.next = null; map.ready = true; }
+      if (map.row >= TALL && (this.worker || this.contours())) { [map.image, map.back] = [map.back, map.image]; map.centre = map.next; map.samples = map.fresh; map.step = map.level; map.next = null; map.ready = true; }
     }
     const last = this.track[this.track.length - 1];
     if (!last || Math.hypot(last[0] - s.at.x, last[1] - s.at.z) > 5) { this.track.push([s.at.x, s.at.z]); if (this.track.length > 160) this.track.shift(); }
@@ -135,14 +226,16 @@ export class RoverDisplays {
 
   /** The patch the vehicle stands in was laid anew: everything told in it moves along. */
   rebase(move) {
+    if (this.worker) { this.revision++; this.sent = null; }
     this.track = this.track.map(([x, z]) => move(x, z));
-    this.map.ready = false; this.map.next = null; this.map.row = 0;
+    this.map.samples = null; this.map.ready = false; this.map.next = null; this.map.row = 0;
   }
 
   /** Draws the ground that was read, some rows a frame; true when all of it is there. */
   contours() {
     const { map } = this, h = map.fresh, W = WIDE * 12, H = TALL * 12;
-    map.back ??= Object.assign(document.createElement('canvas'), { width: W, height: H });
+    map.back ??= typeof document === 'undefined' ? new OffscreenCanvas(W,H)
+      : Object.assign(document.createElement('canvas'), { width: W, height: H });
     const g = map.back.getContext('2d');
     if (map.drawn < 0) {
       map.low = Infinity; map.high = -Infinity;
@@ -267,5 +360,5 @@ export class RoverDisplays {
     this.panel('volts', (g, w, h) => { this.text(String(Math.round(784 + s.charge * .32 - s.power * .11)), w - 84, h - 16, 58, WHITE, 'right'); this.text('V', w - 74, h - 16, 40, ice(.75)); });
   }
 
-  dispose() { this.texture.dispose(); }
+  dispose() { if(this.worker)this.stopInstruments(); this.texture.dispose(); }
 }
