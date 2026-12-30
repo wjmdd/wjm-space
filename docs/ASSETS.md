@@ -25,10 +25,20 @@ node tests/tianheng-asset.mjs
 
 生成的工程为 `artifacts/Tianheng-III/TH-07.blend`，已打包材质贴图。导出会替换 `engine/wjm/tianheng.wjm`。按米建模，舰首朝游戏局部 −Z。三个距离档共用材质和顶点数据，推进光晕使用模型导出的喷口位置。侧舷机库和舰载艇用于表现比例，暂未开放实体停靠。
 
+Blender 和游戏共用 [金属度与粗糙度基值](../engine/wjm/th07-surfaces.json)，各项按材质编号依次记录这两个数值。游戏会按局部磨损、凹陷和光照进一步计算表面反射。仅修改基值时无需重新烘焙几何体。
+
+需要在其他引擎中评估时，在 Blender 命令的 `--` 后增加 `--fbx`，可省略 `--export`。分件模型、三张线性数据贴图及材质表写入 `artifacts/Tianheng-III/Interchange`。FBX 保留共同原点。以材质表的 sRGB 底色转线性后乘 reflectance，粗糙度乘 roughness 贴图和 1.16。法线贴图采用 OpenGL 方向，目标软件使用 DirectX 方向时翻转绿色通道。动态舰体阴影、行星反射与引擎光效由游戏实现，需要在目标引擎中重新配置。
+
 ## 本地挂接
 
 准备上述版本的本地 Deep Space 工作副本，需要其中的 `assets`、`vendor`、`worlds`。只需保留音频中的 `assets/audio/sfx`。在仓库根目录执行 `pwsh -File tools/attach-assets.ps1 -Upstream ..\Deep-Space`。脚本只创建本地目录联接，不覆盖现有目录。可用 `pwsh -File tools/build.ps1 -Upstream ..\Deep-Space` 一次完成构建和挂接。
 
 如有获准使用的匹配美术工程，在 Blender 后台用 `tools/export-carrier.py` 导出，然后将 `data/titanium.wjm`、`data/titanium.maps` 复制到 `engine/wjm`，用 `tools/hull-occlusion.py` 在 Blender 内烘焙 `titanium.ao`。三份文件应来自同一次导出。文件齐全时额外加载尘世级。
+
+## 可选 NVIDIA 神经渲染运行库
+
+`nvngx_dlssnr.dll` 是 NVIDIA 的专有运行库。公开仓库、构建脚本和标准打包清单均排除该文件和模型。开发核对参考 [DLSS5oneclick 的安装器源码](https://github.com/faisalkindi/DLSS5oneclick/blob/main/src/installer.rs)、[NeuralLinx 的 D3D12 参数示例](https://github.com/InfernalSyndicate/NeuralLinx/blob/main/helper/nlx_nr.cpp) 和随 Streamline SDK 提供的 NGX 头文件。文件签名与散列值用于识别本机版本，发布前还需单独确认授权。
+
+RTX 40 系独立测试目录使用 SilyNoMeta 发布的 [RTX Encore v2.8.0](https://github.com/SilyNoMeta/rtx-encore/releases/tag/v2.8.0) 中的 `alternative-proxies/rtx-encore.asi` 及其第三方声明，另配本机 NVIDIA 签名的 310.9.16.0 运行库。该社区插件没有数字签名。应用在创建设备前校验插件和运行库的 SHA-256，再由本地可选模块加载插件。源码、标准包和公开构建均不携带这些第三方二进制。参见 [社区 NR 技术说明](https://github.com/SilyNoMeta/rtx-encore/blob/main/docs/NEURAL-RENDERING.zh-CN.md)。
 
 本地打包目录仅供开发测试。源码公开不代表资产已经获得商业发行授权。
