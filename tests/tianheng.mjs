@@ -31,6 +31,13 @@ export async function run({api,wait,shot,doc,config,tap,down,up,until}){
     c.yaw=c.wantYaw=yaw*rad;c.pitch=c.wantPitch=pitch*rad;c.wantRange=c.range=range;
     await wait(1650);await shot('th-'+label);
   };
+  if(config.views){
+    await wait(1000); // Let the boarding toast expire before the first exposure.
+    await snap('rake',-127,22,8370,.72,.50,.40,-32);
+    await snap('alloy',-62,17,8260,-.84,-.15,-.48,59);
+    await snap('deck',-48,26,8720,.66,.53,-.49,139);
+    await snap('side-light',-105,13,7630,-.98,.08,.31,45);
+  }
   await snap('bow',-126,21,8920,-.71,.83,-.54,25);
   await snap('stern',-52,17,8950,-.66,.7,.8,75);
   await snap('broadside',-90,9,7720,-.75,.6,-.29,105);

@@ -5,7 +5,8 @@ export async function run({api,win,config,tap,wait,until,hud,shot}){
   const data=save.flagship;
   const {nav}=api._internals;
   console.log('[restore]',data.active,data.systemId,data.primary,data.target,data.view);
-  tap(13);await wait(1080);assert.equal(hud.screen(),'home');
+  if(hud.screen()==='splash')tap(13);
+  await wait(1080);assert.equal(hud.screen(),'home');
   await shot('continue');
   tap(13);await until(()=>hud.screen()==='play'&&!api._internals.carrier.anchored&&api.state==='space','restored');
   const {carrier:c}=api._internals;

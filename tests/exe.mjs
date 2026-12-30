@@ -24,6 +24,10 @@ export async function run(args){
     console.log('[input '+secs()+']',name,api.state,hud.screen());
   };
   const env={...args,wait,until,down,up,tap,shot};
+  const entryLap=async(id,interval=6000,warm=1800)=>{
+    const {sweep}=await import('./dlss-sweep.mjs');
+    await sweep({...env,id,take:()=>{},config:{...config,interval,warm,order:String(config.quality??3)}});
+  };
   if(config.visible){
     await until(()=>native.desktop(10),'Foreground HWND',5800);
   }
@@ -41,6 +45,7 @@ export async function run(args){
   up(32);await wait(1100);await shot('hangar');
   const {departure:d,shipView:view,nav}=api._internals;
   assert.equal(d.bay.id,'A01');
+  if(config.entryCourse)await entryLap('hangar');
   assert.ok(doc.pointerLockElement,'pointer lock');
   down(160);down(87);
   await until(()=>d.nearRamp(),'ramp');
@@ -52,10 +57,15 @@ export async function run(args){
   await until(()=>view.walkPos.z< -5.5&&Math.hypot(view.walkPos.x,view.walkPos.z-(view.def.dims?.seatZ??-7.35))<1.9,'pilot seat');
   up(87);tap(70);
   await until(()=>api.state==='landed'&&view.seatT>=1,'seated');
-  await wait(950);await shot('seated');down(87);
+  await wait(950);await shot('seated');
+  if(config.entryCourse)await entryLap('seated');
+  down(87);
   await until(()=>api.state==='takeoff','takeoff');
-  await wait(5200);await shot('launch');
+  if(config.entryCourse)await entryLap('launch',5200,1);
+  else await wait(5200);
+  await shot('launch');
   await until(()=>api.state==='space'&&!hud.live.departure,'clear');
+  if(config.entryCourse)await entryLap('exit',6200,320);
   up(87);await wait(1050);await shot('outside');
   if(view.isCockpit())tap(86);
   await wait(1550);await shot('chase');

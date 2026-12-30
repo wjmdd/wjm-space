@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 // the player at the outer edge of A01 for isolated navigation tests.
 export async function run(env){
   const {api,win,doc,keys,config,shot,down,up,wait,until,tap,hud}=env;
-  const {carrier:c,nav,shipView,universe}=api._internals;
+  const {nav,shipView,universe}=api._internals;
   const T=api._THREE;
   if(hud.screen()==='splash'){tap(13);await wait(700)}
   if(hud.screen()==='home'){
-    tap(13);
+    // A real mouse resting over the free-flight item can move the selection
+    // in visible test runs. Activate the intended home button explicitly.
+    hud.click('hero-start-btn');
     await until(()=>hud.screen()==='arrival','arrival');
     down(32);await until(()=>api.state==='hangar'&&!hud.live.arrival,'hangar');up(32);await wait(840);
   }
@@ -20,6 +22,12 @@ export async function run(env){
     shipView.forceChase();shipView.closeRamp();nav.vel.setScalar(0);
     await wait(820);await shot('port-test');
     if(!config.small){
+      if(config.hull && api._internals.carrier.id!==config.hull){
+        assert.ok(api._internals.carrier.members.some(m=>m.id===config.hull&&m.hull),'Requested ship not installed');
+        tap(120);
+        await until(()=>api._internals.carrier.id===config.hull,'F9 '+config.hull,3500);
+      }
+      const c=api._internals.carrier;
       assert.ok(c.present,'carrier near station');
       if(config.rendezvous){
         tap(84);await until(()=>c.inRange&&!c.approaching,'rendezvous');

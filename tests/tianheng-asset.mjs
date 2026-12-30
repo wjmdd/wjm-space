@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {gunzipSync} from 'node:zlib';
-import {decodeTianheng} from '../engine/wjm/tianheng.js';
+import {decodeTianheng,finish} from '../engine/wjm/tianheng.js';
 
 const raw=gunzipSync(readFileSync(new URL('../engine/wjm/tianheng.wjm',import.meta.url)),
   {maxOutputLength:96*1024*1024});
@@ -26,8 +26,19 @@ for(const g of hull.geometry){
     assert.equal(a.count,g.attributes.position.count);
     assert.ok(a.array.every(Number.isFinite));
   }
-  occlusion ||= g.attributes.color.array.some(c=>c<.9);
+  assert.equal(g.attributes.color.itemSize,4);
+  assert.ok(g.attributes.color.array.every(c=>c>=0&&c<=1));
+  occlusion ||= g.attributes.color.array.some((c,i)=>i%4<2&&c<.9);
 }
 assert.ok(occlusion&&hull.rays>0,'production geometry must have baked visibility');
 assert.ok(triangles[0]<triangles[1]&&triangles[1]<triangles[2]&&triangles[2]>500000);
+const paint=finish(hull,(bytes,srgb,size)=>{
+  assert.equal(bytes.length,4*size**2);
+  return null;
+});
+const coatings=hull.batches.map((_,i)=>paint(i,{attach(){}}));
+const [ceramic,,,,edge,,steel,moly]=coatings;
+assert.ok(edge.metalness>.9&&steel.metalness>.85&&moly.metalness>.8);
+assert.ok(ceramic.metalness<.3&&ceramic.roughness>steel.roughness);
+assert.ok(coatings.every(m=>m.metalness>=0&&m.metalness<=1&&m.roughness>0&&m.roughness<=1));
 console.log('TH-07 checked:',hull.length,'m, LOD triangles',triangles,'AO samples',hull.rays);

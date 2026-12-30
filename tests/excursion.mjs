@@ -32,11 +32,17 @@ export async function run({api,ctx,config,win,doc,hud,shot,tap,down,up,wait,unti
   tap(13);await until(()=>hud.screen()==='home','title');await wait(1150);await take('title');
   await menu('实景试飞');await wait(680);await take('destinations');
   for(const [index,id] of places.entries()){
-    const place=landmarks[id];
+    const place={...landmarks[id]};
+    // The site file and the normal 450 m menu entry remain unchanged.
+    if(config.low&&id==='canopy')place.agl=120;
     if(index){tap(27);await until(()=>hud.screen()==='pause','pause');await wait(500);await menu('切换试飞地点')}
     await until(()=>hud.screen()==='excursion','destinations');
-    await menu(place.title);
-    await until(()=>hud.screen()==='play'&&!api._internals.paused&&win.wjm.excursion.site===id,'arrival at '+id);
+    const original=landmarks[id].agl;
+    try{
+      landmarks[id].agl=place.agl;
+      await menu(place.title);
+      await until(()=>hud.screen()==='play'&&!api._internals.paused&&win.wjm.excursion.site===id,'arrival at '+id);
+    }finally{landmarks[id].agl=original}
     const {universe,nav,ship,nodePipeline,celestialClock,spaceCtl,graphics,nearest}=api._internals;
     const p=universe.system.planets[0];
     await wait(2100);await take(id+'-loading');
@@ -55,20 +61,66 @@ export async function run({api,ctx,config,win,doc,hud,shot,tap,down,up,wait,unti
       console.log('[departure from site]',id,JSON.stringify({dx,dz,velocity:nav.vel,hSpeed:walkCtl.hSpeed,walk:walkCtl.moveInput,grounded:walkCtl.grounded,swimming:walkCtl.swimming}));
       await take(id+'-unexpected');throw Error('drift at '+id+' '+dx+' '+dz);
     }
+    // A cold pipeline cache can still be presenting the previous view
+    // behind a live HUD while the first surface pipelines compile.
+    if(config.expectCinema){
+      const startResolves=native.screen(4).resolves;
+      const {encore}=await import('../runtime/encore.mjs');
+      await until(()=>encore.active&&native.screen(4).resolves>=startResolves+6,
+        'cinematic frames at '+id,90000);
+    }
+    const entered=native.screen(4);
+    await until(()=>native.screen(4).resolves>=entered.resolves+12,'first uninterrupted world frames '+id,120000);
     const begin=native.screen(4),now=performance.now();
     await wait(2600);const end=native.screen(4),dt=(performance.now()-now)*.001;
     const cloud=nodePipeline.cloudPass;
-    console.log('[trip]',id,JSON.stringify({dx,dz,clock:celestialClock.hours,sun:hud.solarTime(),fps:(end.frame-begin.frame)/dt,fg:(end.generated-begin.generated)/dt,
-      enabled:spaceCtl.enabled,tier:graphics.tier,quality:end.quality,clouds:[cloud?.target?.width,cloud?.target?.height],mesh:p.lod.debugStats().visibleMaxLevel}));
+    console.log('[trip]',id,JSON.stringify({dx,dz,clock:celestialClock.hours,sun:hud.solarTime(),fps:(end.resolves-begin.resolves)/dt,fg:(end.generated-begin.generated)/dt,
+      enabled:spaceCtl.enabled,tier:graphics.tier,quality:end.quality,clouds:[cloud?.target?.width,cloud?.target?.height],steps:cloud?.steps,mesh:p.lod.debugStats().visibleMaxLevel}));
+    if(config.expectUltra){
+      assert.equal(graphics.tier,'ultra');
+      assert.equal(end.quality,4);
+      assert.equal(cloud.steps,128);
+      assert.ok(cloud.fullClouds);
+      if(win.wjm.cloudMode===2){
+        const scale=Math.min(1,Math.sqrt(3440*1440/(end.width*end.height)));
+        const size=f=>[end.width,end.height].map(v=>Math.round(v*scale*f));
+        assert.ok(cloud.cinemaClouds);
+        const history=cloud.history[cloud.historyIndex];
+        assert.deepEqual([history.width,history.height],size(1));
+        assert.deepEqual([cloud.target.width,cloud.target.height],size(0.8));
+      }else if(end.width*end.height<=3440*1440){
+        assert.deepEqual([cloud.target.width,cloud.target.height],[end.width,end.height]);
+      }
+      const {encore}=await import('../runtime/encore.mjs');
+      await encore.poll();
+      assert.ok(encore.loaded);
+      assert.equal(encore.active,!config.expectOff,'unexpected NR state at '+id);
+      if(config.expectCinema){
+        assert.equal(encore.passes,3);
+        assert.equal(win.wjm.nrLight,3);
+        assert.equal(nodePipeline.grade.uniforms.uDetail.value,0.15);
+        assert.equal(nodePipeline.grade.uniforms.uCinema.value,1);
+        assert.deepEqual([end.width,end.height],[+config.width,+config.height]);
+        assert.deepEqual([end.sceneWidth,end.sceneHeight],[end.width,end.height]);
+      }
+      if(config.expectOff)assert.equal(encore.label,'关闭');
+      console.log('[trip] NR',id,encore.label);
+    }
     assert.ok(!end.failed && (!end.quality||end.evaluations>begin.evaluations));
     await take(id);
-    const compare=async()=> (await import('./dlss-sweep.mjs')).sweep({api,native,hud,wait,until,config,take,id});
+    const compare=async()=> (await import('./dlss-sweep.mjs')).sweep({api,native,hud,wait,until,config,take,id,down,up});
     if(config.compare&&!config.playHud)await compare();
     if(config.timing)await (await import('./gpu-time.mjs')).measure(hud.display,tag+'-'+id);
     tap(118);await wait(920);
     assert.equal(ship.debugHidden,false);
     assert.equal(doc.body.classList.contains('hide-hud'),false);
     await take(id+'-play');
+    if(config.cockpit&&api.state==='space'){
+      const view=api._internals.shipView;
+      if(!view.isCockpit())tap(86);
+      await until(()=>view.isCockpit()&&view.panoramic,'cockpit '+id);
+      await wait(1100);
+    }
     if(config.compare&&config.playHud)await compare();
     if(config.navigation)await (await import('./navigation-flight.mjs')).testCourse({api,wait,down,up});
     if(config.move){
