@@ -2,7 +2,6 @@
 // Four R8 quadrants: displaced turf, moss, wear, and canopy optical depth.
 // The places grow independently of the current sun, camera and draw LOD.
 import * as THREE from 'three';
-import { hollow } from './woodland-pattern.js';
 import { vegetationDisturbance } from './disturbance.js';
 import { UPROOT } from './tree-strikes.js';
 import { isConifer } from './tree-country.js';
@@ -272,7 +271,8 @@ export class Grove {
           tile[base+3] = broad;
           tile[base+4] = fine;
           tile[base+5] = breaks;
-          tile[base+6] = hollow(X,Y,Z,salt);
+          // Same hollow as woodland-pattern.js, reusing the two waves above.
+          tile[base+6] = Math.sin(X*.115 + Y*.081 - Z*.17 + .46*broad + .14*narrow + salt);
           tile[base+7] = Math.abs(dx)+Math.abs(dy);
           tile[base+8] = grassStand(X,Y,Z,salt);
         }
@@ -295,7 +295,6 @@ export class Grove {
     this.left = chart.x * 2048 - 127.5;
     this.top = chart.y * 2048 - 127.5;
     this.planet = planet;
-    const [bare, moss, trail, roof, gap] = this.planes;
     for (const plane of this.planes) plane.fill(0);
     const entries = planet.flora?.trees?.entries;
     const trees = forest?.planet === planet && entries && forest.field?.cells.length
@@ -387,7 +386,19 @@ export class Grove {
       }
     }
     this.prepareTiles(planet, camera);
-    const data = chart.map.image.data;
+    this.compose(chart.map.image.data);
+    this.version++;
+    this.elapsed = performance.now() - start;
+  }
+
+  compose(data) {
+    // prepareTiles publishes the complete window in row-major order.
+    const native = globalThis.wjm?.composeGrove;
+    if (native) {
+      native(this.planes, Array.from(this.tiles.values()), data);
+      return;
+    }
+    const [bare, moss, trail, roof, gap] = this.planes;
     for (let y = 0; y < SIDE; y += 16) for (let x = 0; x < SIDE; x += 16) {
       const tile = this.tiles.get((this.top+y)*65536+this.left+x);
       for (let j=y; j<y+16; j++) for (let i=x; i<x+16; i++) {
@@ -419,7 +430,5 @@ export class Grove {
         data[row+WIDTH*SIDE+SIDE] = Math.round(shade*255);
       }
     }
-    this.version++;
-    this.elapsed = performance.now() - start;
   }
 }

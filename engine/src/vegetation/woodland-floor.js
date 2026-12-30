@@ -407,7 +407,7 @@ export class WoodlandFloor {
     }
   }
 
-  update(scatter, rocks, plants, camera, altitude) {
+  update(scatter, rocks, plants, camera, altitude, driving = false) {
     const { planet, field } = scatter;
     const desc = planet?.terrainMaterial?.userData.wgslWorld;
     const source = scatter.meshes.grassNear;
@@ -438,9 +438,20 @@ export class WoodlandFloor {
     if (!this.projected || places !== this.places || this.density !== density || this.camp !== field.camp || this.site !== field.site ||
         this.origin.distanceToSquared(camera) > 512 ** 2 || (ready && !this.planted)) {
       this.reset(camera, field, density);
+      this.rideAt = -Infinity;
       this.places = places;
       this.planted = ready;
     }
+    // Keep nearby dust and leaves animated. The underlying litter
+    // chart is planet-fixed, so a car need not repack it on every frame.
+    const now = performance.now();
+    if (driving && this.rideEye && this.projected && !this.pending && this.grove === grove &&
+        this.treeRevision === grove?.version && now - this.rideAt < 90 &&
+        this.rideEye.distanceToSquared(camera) < 1.2 ** 2) return;
+    if (driving) {
+      (this.rideEye ??= new THREE.Vector3()).copy(camera);
+      this.rideAt = now;
+    } else this.rideAt = -Infinity;
     this.centre.copy(camera).sub(this.origin);
     const x = this.centre.dot(this.u), y = this.centre.dot(this.v);
     const tx = Math.floor(x / TILE), ty = Math.floor(y / TILE);
@@ -477,7 +488,7 @@ export class WoodlandFloor {
         this.map.userData.uploadRegions = { version:this.map.version, rects };
       }
     }
-    const now = performance.now(), refresh = changed || now - this.lastSample > 300;
+    const refresh = changed || now - this.lastSample > 300;
     if (refresh || this.placed.distanceToSquared(camera) > 0.1 ** 2) {
       this.draw(this.centre, planet.lod, now);
       if (places && planet.group) {

@@ -108,6 +108,16 @@ function publish(field,mesh,camera,kind,density,index=0) {
       if (field.abovePlantRange(cells,camera,range)
           || (tier === 'near' && field.outsideNearTrees(cells,camera,range))
           || !field.hasTreeGroup(index,cells,density,extent)) source.count=0;
+      else {
+        const hi = mesh.userData.lodRange[1]*(field.treeLodScale || field.lodScale || 1);
+        const height = mesh.userData.treeHeight * (field.treeFocalScale || 1) / TREE_LOD.ref;
+        const low = mesh.userData.lodRange[0]*(field.treeLodScale || field.lodScale || 1);
+        const band = low * Math.min(TREE_LOD.band,TREE_LOD.shadow);
+        const stages = mesh.userData.stageScale;
+        source.count = field.treePrefix(index,cells,camera,hi,height,stages,band)*stride*stride;
+        source.shadowCount = source.count && Math.min(source.count,
+          field.treePrefix(index,cells,camera,hi*TREE_LOD.shadow,height,stages,low*TREE_LOD.shadow)*stride*stride);
+      }
     }
   } else if (field.abovePlantRange(cells,camera,Math.min(range,field.radius))) {
     source.count=0;
@@ -160,6 +170,10 @@ export class GpuScatter extends Scatter {
   }
 
   clear() {
+    for (const field of [this.field, this.wideField, this.crestField]) {
+      field?.prefetch?.stop();
+      if (field) field.prefetch=null;
+    }
     this.shrubField?.prefetch?.stop();
     if (this.shrubField) this.shrubField.prefetch=null;
     this.floor?.clear();
@@ -321,6 +335,12 @@ export class GpuScatter extends Scatter {
     const beyond=forestFields.get(planet)?.scrub;
     if (beyond) beyond.cut=0;
     if (this.unripe.length) this.ripen(planet,performance.now()+(alt<60 ? 6 : 2));
+    if (globalThis.wjm?.flight && !globalThis.wjm.display?.film && alt>30 && alt<260 &&
+        this.field.cells.length && this.wideField.cells.length && this.crestField.cells.length) {
+      // With all rings visible, bound background replacement work. Keep
+      // the full grant for the first fill, close landings and photo mode.
+      budget=Math.min(budget, alt>55 ? .65 : .94);
+    }
     const deadline=performance.now()+budget;
     const ascending=alt>this.previousAltitude;
     this.previousAltitude=alt;

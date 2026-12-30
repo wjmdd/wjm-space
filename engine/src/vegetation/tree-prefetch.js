@@ -1,3 +1,4 @@
+import { paintSnapshot } from '../rock-paint.js';
 import { Vector3 } from '../../vendor/three.core.js';
 
 // The wood round a place nobody has been to yet takes one thread seven seconds,
@@ -11,11 +12,16 @@ export class TreePrefetch {
   constructor(field, planet, spawn = null, count = spawn ? 1 : hands(field)) {
     this.field = field;
     this.lanes = [];
+    this.grass = !field.wood && !field.shrub;
     try {
       const url = new URL('./tree-cell-worker.js', import.meta.url);
       url.search = new URL(import.meta.url).search;
       const { kinds, rain, room } = planet.flora?.trees ?? {};
       const snapshot = planet.createGridSnapshot();
+      if (this.grass) {
+        const { r, g, b } = planet.flora.grassTint;
+        snapshot.grass = { paint: paintSnapshot(planet), tint: { r, g, b } };
+      }
       snapshot.material.pal.slopeLo = planet.pal.slopeLo;
       snapshot.material.pal.slopeHi = planet.pal.slopeHi;
       for (let i = 0; i < count; i++) {
@@ -35,7 +41,8 @@ export class TreePrefetch {
   pump(job, contactReach) {
     if (!this.lanes.length || !job?.plan || job.settling) return;
     // Bound cache probes on long runs of resident cells during flight.
-    const end=Math.min(job.plan.length,Math.max(job.ahead || 0, job.index + 8)+2048);
+    const first = Math.max(job.ahead || 0, job.index + (this.grass ? 0 : 8));
+    const end = Math.min(job.plan.length, first + (this.grass ? 1024 : 2048));
     // Keep the workers busy while the render thread compiles or draws.
     // Each answers in order. Never wait for its next result.
     while (this.lanes.length) {
@@ -46,19 +53,22 @@ export class TreePrefetch {
 
   enqueue(lane, job, contactReach, end) {
     const field = this.field;
-    // Leave the very first cells to the foreground while the worker starts.
-    // Small groups near the eye limit the latency of exact root placement.
+    // Grass cells are cheap to discover but expensive to place against
+    // the soil. Send the nearest roots first, in short batches.
     const cells = [];
-    let i = Math.max(job.ahead || 0, job.index + 8);
-    while (i < end && cells.length < 256) {
+    const limit = this.grass ? 48 : 256;
+    let i = Math.max(job.ahead || 0, job.index + (this.grass ? 0 : 8));
+    while (i < end && cells.length < limit) {
       const cell = job.plan[i++];
       const cached = field.cache.get(cell.key);
       if (cached === undefined || (cached && !cached.contact && cell.distance <= contactReach)) cells.push(cell);
-      if (cells.length >= 48 && cell.distance <= contactReach) break;
+      if (cells.length >= (this.grass ? 12 : 48) && cell.distance <= contactReach) break;
     }
     job.ahead = i;
     if (!cells.length) return false;
-    lane.batches.push({ job, cells, contactReach });
+    // Discovery records are recycled on a new pass. A late reply may
+    // still warm the cache, but must use the original planet-fixed keys.
+    lane.batches.push({ job, cells: this.grass ? cells.map(c => c.key) : cells, contactReach });
     try { lane.worker.postMessage({ cells, contactReach, density: field.shrub ? field.shrubDensity : field.rootDensity }); }
     catch { this.stop(); }
     return true;
@@ -69,10 +79,11 @@ export class TreePrefetch {
     const { job, cells, contactReach } = lane.batches.shift();
     const field = this.field;
     // (what was asked for from another place in the same wood is as good here)
-    if (!field.job || (field.job !== job && !field.wood)) return;
+    if (field.prefetch && field.prefetch !== this) return;
+    if (!field.job || (field.job !== job && !field.wood && !this.grass)) return;
     if (!Array.isArray(results) || results.length !== cells.length) return this.stop();
     for (let i = 0; i < cells.length; i++) {
-      const key = cells[i].key;
+      const key = this.grass ? cells[i] : cells[i].key;
       const saved = results[i];
       const cached = field.cache.get(key);
       if (cached !== undefined) {
@@ -86,7 +97,10 @@ export class TreePrefetch {
   }
 
   stop() {
-    for (const lane of this.lanes) lane.worker.terminate();
+    for (const lane of this.lanes) {
+      lane.batches.length = 0;
+      lane.worker.terminate();
+    }
     this.lanes.length = 0;
   }
 }

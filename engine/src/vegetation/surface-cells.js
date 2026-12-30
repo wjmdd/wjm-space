@@ -10,6 +10,7 @@ import { crowdAt, entryFor, GROVE_GROWTH, GROVE_SPREAD, individualRoll, treeAge,
 import { KINDS } from './tree-country.js';
 import { coverIn, statureIn } from './stand-age.js';
 import { treeForm } from './tree-form.js';
+import { TREE_LOD } from './tree-lod.js';
 export { GROVE_GROWTH, GROVE_SPREAD, treeStage };
 import {
   CELL_FLOATS, DROWNED, GRASS_GRID, RAIN_STEPS, TREE_LANES, cellDensity, cellPoint, contactSamples,
@@ -312,12 +313,15 @@ export class SurfaceCells {
       }
       if (performance.now()>=deadline) return;
     }
-    const contactReach=this.shrub ? Infinity : TREE_CONTACT_END+margin*2+this.size;
-    if (((this.wood && this.rootDensity) || (this.shrub && this.shrubDensity)) && typeof Worker!=='undefined') {
+    const grass=!this.wood && !this.shrub;
+    const grassJobs=grass && globalThis.wjm?.flight && !globalThis.wjm.display?.film
+      && planet.landform && (planet.type==='lush' || planet.type==='ocean') && planet.flora?.grassTint;
+    const contactReach=grass ? this.contactReach ?? GRASS_CONTACT
+      : this.shrub ? Infinity : TREE_CONTACT_END+margin*2+this.size;
+    if ((grassJobs || (this.wood && this.rootDensity) || (this.shrub && this.shrubDensity)) && typeof Worker!=='undefined') {
       this.prefetch??=new TreePrefetch(this,planet);
       this.prefetch.pump(job,contactReach);
     }
-    const grass=!this.wood && !this.shrub;
     let laid=false;
     if (!job.settling) {
       // Build the next field cache during the already budgeted traversal.
@@ -327,7 +331,17 @@ export class SurfaceCells {
       do {
         const cell=job.plan[job.index++];
         if (!cell) break;
-        if (!this.cache.has(cell.key)) this.cache.set(cell.key,describe(planet,cell,this));
+        if (!this.cache.has(cell.key)) {
+          // Give the worker one frame per scan while the old field is
+          // visible. Never stall a cold arrival or wait on a busy thread.
+          if (grassJobs && this.cells.length && !this.initial && !job.yielded &&
+              job.ahead>job.index && this.prefetch?.lanes.length) {
+            job.yielded=true;
+            job.index--;
+            return;
+          }
+          this.cache.set(cell.key,describe(planet,cell,this));
+        }
         const saved=this.cache.get(cell.key);
         job.retain?.set(cell.key,saved);
         if (saved) {
@@ -524,6 +538,14 @@ export class SurfaceCells {
     const nearest = this.nearestTree ??= new Float64Array(first.length);
     const most = this.mostTrees ??= new Uint32Array(first.length * RINGS);
     first.fill(count); nearest.fill(Infinity); most.fill(0);
+    const heads = this.treeHeads ??= new Int32Array(first.length);
+    heads.fill(-1);
+    const length = limit * this.stride ** 2;
+    if (!this.treeNext || this.treeNext.length < length) {
+      this.treeNext = new Int32Array(length);
+      this.treeRoots = new Float32Array(length * 6);
+    }
+    const roots = this.treeRoots;
     const d = this.data, stride = this.stride, rate = Math.fround(density);
     const words = new Uint32Array(d.buffer, d.byteOffset, d.length);
     for (let c = 0; c < count; c++) {
@@ -542,7 +564,19 @@ export class SurfaceCells {
         const s = (lane % stride + randomLane(seed,1)) / stride;
         const t = (Math.floor(lane / stride) + randomLane(seed,2)) / stride;
         const offset = c < this.contact[0] ? this.contact[1 + c * stride * stride + lane] : 0;
-        nearest[slot] = Math.min(nearest[slot], cellPoint(cell,s,t).distanceTo(this.origin) - Math.abs(offset) - 1);
+        const point = cellPoint(cell,s,t).sub(this.origin);
+        nearest[slot] = Math.min(nearest[slot], point.length() - Math.abs(offset) - 1);
+        // Share the existing placement scan. Link by kind and age, farthest
+        // cell first. Ignore occlusion and exclusions, as these can only
+        // remove roots. The exact soil offset is looked up at draw time.
+        const i = c * stride * stride + lane, at = i * 6;
+        this.treeNext[i] = heads[slot]; heads[slot] = i;
+        roots[at] = point.x; roots[at+1] = point.y; roots[at+2] = point.z;
+        const kind = sorts[lane] & 63;
+        const crowd = crowdAt(words,base,lane,stride,coverIn(d[base+19]));
+        roots[at+3] = individualRoll(kind,randomLane(seed,11),crowd);
+        roots[at+4] = treeForm(kind,crowd,k=>randomLane(seed,k),statureIn(d[base+19])).height;
+        roots[at+5] = 1 + (randomLane(seed,3)-0.5)*0.30;
       }
     }
   }
@@ -559,6 +593,50 @@ export class SurfaceCells {
       if (cells > this.treeLimit || this.nearestTree[at + s] <= reach) return true;
     }
     return false;
+  }
+
+  // Bound the prefix of roots sent to vegetation-placement-wgsl. The
+  // species-only test can otherwise schedule every variation of a single
+  // tree for both the eye and all shadow cameras. Only shrink prefixes we
+  // have scanned in full, and keep both sides of any ambiguous GPU rounding.
+  treePrefix(pick, cells, camera, reach, height, stages, inner = 0) {
+    if (!cells || cells > this.treeLimit || !this.treeHeads) return cells;
+    const at = (pick & 63)*3, n = (pick >>> 13)&15, v = (pick >>> 9)&15;
+    const x = camera.x-this.origin.x, y = camera.y-this.origin.y, z = camera.z-this.origin.z;
+    const roots = this.treeRoots, lanes = this.stride**2, end = cells*lanes;
+    let kept = 0;
+    for (let s = 0; s < 3; s++) {
+      if (!(pick & (64 << s))) continue;
+      const scale = height * (s && stages ? stages[1+s] : 1);
+      for (let i = this.treeHeads[at+s]; i >= kept; i = this.treeNext[i]) {
+        if (i >= end) continue;
+        const r = i*6, roll = roots[r+3]*n;
+        if (n && (roll < v-0.001 || roll > v+1.001)) continue;
+        const offset = i < this.contact[0]*lanes ? this.contact[1+i] : 0;
+        // DROWNED is a rejection marker, not a 96 m uncertainty in the
+        // position of a root. The placement shader never fades it out.
+        if (offset < DROWNED/2) continue;
+        const stretch = roots[r+5] * Math.max(TREE_LOD.min, Math.min(TREE_LOD.max, scale*roots[r+4]));
+        const edge = reach * stretch * 1.01 + 1;
+        const start = inner * stretch * .99 - 1;
+        const cell = Math.floor(i / lanes), j = cell * CELL_FLOATS + 16;
+        let dx = roots[r]-x, dy = roots[r+1]-y, dz = roots[r+2]-z;
+        // At the far edge of the contact grid the full offset tapers.
+        // Keep every possible position there. In the near field we know
+        // the actual corrected position, even on the side of a mountain.
+        let extra = 0;
+        if (offset) {
+          if (dx*dx+dy*dy+dz*dz < (TREE_CONTACT_FULL-1)**2) {
+            dx += this.data[j]*offset; dy += this.data[j+1]*offset; dz += this.data[j+2]*offset;
+          } else extra = Math.abs(offset) * 1.001;
+        }
+        const squared = dx*dx+dy*dy+dz*dz;
+        if (squared > (edge+extra)**2 || (start>extra && squared < (start-extra)**2)) continue;
+        kept = (cell + 1) * lanes;
+        break;
+      }
+    }
+    return kept/lanes;
   }
 
   // ...and room for no more of them than there are in the first `cells`. Which

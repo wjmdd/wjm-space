@@ -10,7 +10,7 @@ self.onmessage = ({ data: { kind, individual, sprig } }) => {
       self.postMessage({ kind, sprig, mesh }, Object.values(mesh).map((array) => array.buffer));
       return;
     }
-    const { relief, tint } = drawLeafForm(kind, individual);
+    const { relief, tint } = (globalThis.wjmLeaf ?? drawLeafForm)(kind, individual);
     self.postMessage({ kind, individual, relief, tint }, [relief.buffer, tint.buffer]);
   } catch (error) {
     self.postMessage({ kind, individual, sprig, error: String(error?.message || error) });
