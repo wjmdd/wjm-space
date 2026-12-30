@@ -59,5 +59,11 @@ if ($LASTEXITCODE) { throw 'Windows host build failed' }
 if ($LASTEXITCODE) { throw 'Navigation regression failed' }
 & runtime/node.exe tests/tianheng-asset.mjs
 if ($LASTEXITCODE) { throw 'TH-07 model verification failed' }
+& runtime/node.exe tests/nr-runtime.mjs
+if ($LASTEXITCODE) { throw 'NR runtime checks failed' }
+foreach ($test in @('flight-profile','flight-sample')) {
+    & runtime/node.exe "tests/$test.mjs"
+    if ($LASTEXITCODE) { throw "Flight regression failed in $test" }
+}
 if ($Upstream) { & "$PSScriptRoot\attach-assets.ps1" -Upstream $Upstream }
 Write-Output 'Built wjm-space.exe and runtime/wjm.node. Play requires the local scene files described in docs/ASSETS.md.'

@@ -25,7 +25,7 @@ art.mkdir(parents=True,exist_ok=True)
 parser = argparse.ArgumentParser()
 parser.add_argument('--save', action='store_true')
 parser.add_argument('--export', action='store_true')
-parser.add_argument('--glb', action='store_true')
+parser.add_argument('--fbx', action='store_true')
 parser.add_argument('--view', nargs='+', default=[])
 parser.add_argument('--width', type=int, default=1300)
 parser.add_argument('--samples', type=int, default=5)
@@ -652,6 +652,7 @@ def skins():
 
 def material_images(data):
     # Packed images leave the .blend editable and self-contained.
+    profiles = json.loads((dest/'th07-surfaces.json').read_text(encoding='utf-8'))
     size = len(data)
     def image(name,array):
         a = bpy.data.images.new(name,width=size,height=size,alpha=False,is_data=True)
@@ -671,6 +672,10 @@ def material_images(data):
             continue
         tree = mat.node_tree
         p = tree.nodes['Principled BSDF']
+        metallic,roughness = profiles[name[:2]]
+        mat.metallic = metallic
+        mat.roughness = roughness
+        p.inputs['Metallic'].default_value = metallic
         def node(kind,x,y,img=None):
             nd = tree.nodes.new('ShaderNode'+kind)
             nd.location = (x,y)
@@ -687,13 +692,26 @@ def material_images(data):
         gloss = node('TexImage',-1010,113,wear)
         roughen = node('Math',-559,110)
         roughen.operation = 'MULTIPLY'
-        roughen.inputs[1].default_value = palette[name]['roughness']*1.16
+        roughen.inputs[1].default_value = roughness*1.16
         tree.links.new(gloss.outputs[0],roughen.inputs[0])
         tree.links.new(roughen.outputs[0],p.inputs['Roughness'])
         normal = node('TexImage',-1008,-217,norm)
         bump = node('NormalMap',-565,-142)
         tree.links.new(normal.outputs[0],bump.inputs['Color'])
         tree.links.new(bump.outputs[0],p.inputs['Normal'])
+    if args.fbx:
+        out = art/'Interchange'
+        out.mkdir(exist_ok=True)
+        for layer,filename in [(norm,'normal-opengl'),(pigment,'reflectance'),(wear,'roughness')]:
+            layer.save(filepath=str(out/(filename+'.png')))
+        (out/'materials.json').write_text(json.dumps({
+            name:dict(spec,metal=mat.metallic,roughness=mat.roughness,
+                      texture=not spec['emission'] and name not in (sea,hole))
+            for name,mat in mats.items() for spec in (palette[name],)
+        },ensure_ascii=False,indent=2),encoding='utf-8')
+        bpy.ops.export_scene.fbx(filepath=str(out/'TH-07.fbx'),object_types={'MESH'},
+            bake_anim=False,add_leaf_bones=False,use_triangles=True,path_mode='STRIP',
+            axis_forward='-Y',axis_up='Z',apply_unit_scale=True,apply_scale_options='FBX_SCALE_UNITS')
 
 def unwrap():
     for obj in ships:
