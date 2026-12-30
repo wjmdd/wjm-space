@@ -192,7 +192,7 @@ fn getTangentFrame(eye_pos: vec3f, surf_norm: vec3f, uv: vec2f) -> mat3x3f {
   let slORM = slTri(ormMap, ormMapSampler, slUx, slUy, slUz, slTw);
 ` : /* wgsl */`
   let slUv = in.vMapUv * U.uSlUv.xy;
-  var sampledDiffuseColor = textureSample(mapTex, mapSampler, slUv);
+  var sampledDiffuseColor = textureSampleBias(mapTex, mapSampler, slUv, frame.viewport.x);
   let slORM = textureSample(ormMap, ormMapSampler, slUv);
 `;
 

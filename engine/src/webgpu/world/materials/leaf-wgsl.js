@@ -318,6 +318,10 @@ fn leafSeen(in: LeafVOut, blade: Blade, wooden: bool, pixel: vec2f) -> LeafSeen 
   let off = smoothstep(${MASS.from}, ${MASS.to}, length(in.place));
   light.sun *= mix(1.0, ${MASS.sun[0]} + ${MASS.sun[1]} * clamp((in.mass.x + 0.35) / 1.35, 0.0, 1.0), off);
   light.open *= mix(1.0, ${MASS.sky[0]} + ${MASS.sky[1]} * (0.5 + 0.5 * in.mass.y), off);
+  // Let light pick out exposed crowns, leaving visible gaps between
+  // branches. Keep indirect light under the canopy on a separate scale.
+  light.sun *= 1.06 + 0.22*smoothstep(0.24,0.92,in.tone.w);
+  light.open *= mix(0.69,0.91,smoothstep(0.20,0.86,in.tone.w));
   // what the leaves about it throw on it
   light.bounce = tone * vec3f(1.1, 1.2, 0.7) * (0.30 + 0.5 * in.tone.w) * (leafSky(skyUp) + light.bounce);
   let body = bladeBody(front, tone, b);
@@ -337,7 +341,7 @@ fn leafSeen(in: LeafVOut, blade: Blade, wooden: bool, pixel: vec2f) -> LeafSeen 
 @fragment fn fs(in: LeafVOut) -> @location(0) vec4f {
   let shape = i32(in.kind.x % ${LEAF_SHAPES}u);
   var relief = textureSample(leafRelief, leafSampler, in.uv.xy, shape);
-  var tint = textureSample(leafTint, leafSampler, in.uv.xy, shape);
+  var tint = textureSampleBias(leafTint, leafSampler, in.uv.xy, shape, frame.viewport.x * 0.6);
   // nearer than the maps are fine a slanting vein would have steps in it
   let coarse = 1.0 - smoothstep(0.4, 0.85, length(fwidth(in.uv.xy)) * f32(textureDimensions(leafRelief).x));
   if (coarse > 0.0) {
@@ -410,7 +414,9 @@ export function leafMaterial(source, code, textures) {
     leafTint: { get value() { return leafMaps(material.userData.leafKind).tint; } },
   });
   material.userData.wgslWorld = {
-    code, layout: from.layout, uniforms,
+    // The children of a sprig differ only by their geometry and instance
+    // streams. They share the parent plant's material and weather inputs.
+    code, layout: from.layout, uniforms, bindingScope: from.bindingScope,
     attributes: [['position', 'vec3f'], ['normal', 'vec4f'], ['along', 'vec4f'], ['uv', 'vec2f'], ['hinge', 'vec4f'], ['kind', 'vec4u']],
     instanceVertex: 'vs',
     textures: [...textures,

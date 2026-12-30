@@ -339,7 +339,7 @@ fn stoneLight(light: IncidentLight, view: vec3f, normal: vec3f, material: Physic
   let tall = in.vSoil.a;
   // A scan was photographed under a white sky: what lay deep in it is darker
   // in its colour than the stone there is, and here it will be shaded again.
-  var scan = textureSample(map, mapSampler, in.vUv).rgb;
+  var scan = textureSampleBias(map, mapSampler, in.vUv, frame.viewport.x).rgb;
   // The stones that were scanned had moss and lichen on them. Where nothing lives
   // only the light and dark of that is left, on stone of the colour of the bedrock,
   // and of the hues of its own grain a little: the stronger one is, the less of it.

@@ -95,7 +95,7 @@ const RIPPLE_GROUPS = Array.from({ length: RIPPLES / 4 }, (_, i) => Math.round(C
 export const TERRAIN_LAYOUT = [
   ['uFilm', 'vec4f'], ['uAwning', 'f32'], ['uViewToHull','mat4x4f'],
   ['diffuse', 'vec3f'], ['opacity', 'f32'], ['emissive', 'vec3f'], ['roughness', 'f32'],
-  ['metalness', 'f32'], ['fog', 'f32'],
+  ['metalness', 'f32'], ['fog', 'f32'], ['uFlightReach', 'f32'],
   ['uLandingPad', 'vec4f'], ['uLandingRadius', 'f32'],
   ['uTime', 'f32'], ['uSeaCausticK', 'f32'], ['uSeaAbsorption', 'vec3f'], ['uEarthLike', 'f32'],
   ['uSeaScatter', 'vec3f'], ['uDetailK', 'f32'],
@@ -379,12 +379,12 @@ fn aerialPatch(layer: i32, id: vec2f, offset: vec2f, dx: vec2f, dy: vec2f, lit: 
   let axis = turn * inverseSqrt(max(dot(turn, turn), 1e-8));
   let basis = mat2x2f(axis, vec2f(-axis.y, axis.x));
   let scale = 0.74 + 0.65 * fract(dot(hash, vec2f(13.71, 5.31)));
-  let frame = basis * scale;
+  let basisScale = basis * scale;
   let local = vec2f(offset.x + offset.y * 0.5, offset.y * 0.8660254) / 1.7;
-  let uv = frame * local + hash;
-  let gx = frame * dx;
-  let gy = frame * dy;
-  let rgb = textureSampleGrad(uAerialColor, uAerialColorSampler, uv, layer, gx, gy).rgb;
+  let uv = basisScale * local + hash;
+  let gx = basisScale * dx;
+  let gy = basisScale * dy;
+  let rgb = textureSampleGrad(uAerialColor, uAerialColorSampler, uv, layer, gx * frame.viewport.y, gy * frame.viewport.y).rgb;
   var slope = vec2f(0.0);
   if (lit) {
     let n = textureSampleGrad(uAerialDetail, uAerialDetailSampler, uv, layer, gx, gy).rg * 2.0 - 1.0;
@@ -648,7 +648,7 @@ fn roofAt(chart: RoofChart, dx: vec3f, dy: vec3f, wood: i32, up: vec3f, slope: v
     at += eyeRun * (max(over, 0.0) - raised);
   }
   let shape = textureSampleGrad(uCanopyTile, uCanopyTileSampler, at, wood * 2 + 1, gx, gy);
-  let leaves = textureSampleGrad(uCanopyTile, uCanopyTileSampler, at, wood * 2, gx, gy);
+  let leaves = textureSampleGrad(uCanopyTile, uCanopyTileSampler, at, wood * 2, gx * frame.viewport.y, gy * frame.viewport.y);
   let stands = smoothstep(-feather, feather, closed - shape.a);
   let high = shape.b * ROOF_TALL * stands;
   let lean = shape.xy * 2.0 - 1.0;
@@ -1301,6 +1301,15 @@ fn cragAt(n: vec3f, here: vec3f, dx: vec3f, dy: vec3f, metres: f32) -> Crag {
 //#old
 //#end
 override distantLand: bool = false;
+override flightLand: bool = false;
+override orbitalLand: bool = false;
+
+// All high-cost survey layers fade out before the renderer can pick the
+// specialized far pipeline. Adjacent chunks share one continuous response.
+fn surveyWeight(metres: f32) -> f32 {
+  let extent = max(U.uFlightReach, 1.0);
+  return select(1.0, 1.0 - smoothstep(0.50 * extent, extent, metres), U.uFlightReach > 0.0);
+}
 @diagnostic(off, derivative_uniformity)
 @fragment fn fs(in: VOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4f {
   vViewPosition = in.vViewPosition;
@@ -1340,6 +1349,43 @@ override distantLand: bool = false;
     return vec4f(cascadeDebugColor(in.vDirectionalShadowCoord0), 1.0);
   }
   initializeSurfaceCloudLighting(vLocalPos);
+//#land
+  // At orbital range even a single pixel spans hundreds of metres.
+  // Retain the altitude, biome and coastline functions, the ground pages
+  // and the same stellar visibility, atmosphere and temporal outputs.
+  if (orbitalLand) {
+    let up = normalize(vLocalPos);
+    var level = vSurfaceHeight - U.uT0;
+    if (abs(ground.height) < 58.0 || ground.height * level < 0.0) {
+      level = mix(level, ground.height, groundK);
+    }
+    let footprint = max(length(dpdx(vViewPosition)), length(dpdy(vViewPosition)));
+    var stone: vec3f;
+    if (U.uHasSea > 0.5 && level < 0.0) {
+      stone = seaFloor(up, vLocalNrm, -level, footprint, 0.0);
+    } else {
+      let orbital = landCover(up, vLocalNrm, level, ground, footprint);
+      let slope = 1.0 - saturate(dot(vLocalNrm, up));
+      let woods = U.uEarthLike * smoothstep(0.19, 0.85, vExtra.w)
+        * (1.0 - smoothstep(U.uSlopeLo, U.uSlopeHi, slope)) * (1.0 - orbital.snow);
+      stone = mix(orbital.colour, U.uForestC, 0.85 * woods);
+    }
+    let normal = normalize(vLocalNrm * U.uTerrainViewToLocal);
+    var material: PhysicalMaterial;
+    material.diffuseColor = stone;
+    material.diffuseContribution = stone;
+    material.metalness = 0.0;
+    material.roughness = 0.92;
+    material.specularColor = vec3f(0.008);
+    material.specularF90 = 0.20;
+    material.specularColorBlended = material.specularColor;
+    ${SURFACE_LIGHTING_WGSL}
+    var radianceOut = outgoingLight + select(U.uFilm.w, 0.0, U.uOwnSun > 0.5) * stone * vec3f(0.74,0.91,1.31);
+    if (U.fog > 0.5) { radianceOut = applyFog(radianceOut, vFogDepth); }
+    return vec4f(radianceOut, 1.0);
+  }
+//#old
+//#end
   // Scan chart: metres along the chart's T, B and N from the eye.
   var bedSlope = vec3f(0.0);
   var bedRoughness = 0.0;
@@ -1381,6 +1427,7 @@ override distantLand: bool = false;
     let slope = 1.0 - clamp(dot(normalize(vLocalNrm), nd), 0.0, 1.0);
     let vertexFieldFade = 1.0;
     let viewDist = length(vViewPosition);
+    let survey = surveyWeight(viewDist);
     var w = pow(abs(normalize(vLocalNrm)), vec3f(4.0));
     w /= max(w.x + w.y + w.z, 1e-5);
     // The meadow and the general grain layer use the same triplanar taps.
@@ -1449,9 +1496,9 @@ override distantLand: bool = false;
     } else {
 //#land
       let rise = normalize(vLocalNrm); let climb = sqrt(max(0.0, 1.0 - dot(rise, nd) * dot(rise, nd))) / max(dot(rise, nd), 0.05);
-      let craggy = max(smoothstep(0.12, 0.40, ground.rock), smoothstep(0.36, 0.62, climb)) * U.uNearReady;
+      let craggy = max(smoothstep(0.12, 0.40, ground.rock), smoothstep(0.36, 0.62, climb)) * U.uNearReady * survey;
       var crag = Crag(vec3f(0.0), 1.0);
-      if (craggy > 0.0) {
+      if (!flightLand && craggy > 0.0) {
         let dx = -(U.uTerrainViewToLocal * dpdx(vViewPosition)); let dy = -(U.uTerrainViewToLocal * dpdy(vViewPosition));
         gSink = cragSink(rise, terrainDetailPosition(), dx, dy) * smoothstep(0.2, 0.8, craggy);
         crag = cragAt(rise, terrainDetailPosition() + gSink, dx, dy, pixelMetres);
@@ -1715,9 +1762,9 @@ override distantLand: bool = false;
         gCanopySun = (vec3f(roof.sun) + vec3f(1.34, 1.26, 0.42) * roof.through) / max(dot(nd, U.uCanopySun), 0.05) - 1.0;
         gCanopySky = roof.sky;
       }
-      if (viewDist < 1600.0 && U.uEarthLike > 0.0) {
+      if (!flightLand && survey > 0.0 && viewDist < 1600.0 && U.uEarthLike > 0.0) {
         // (the near chart knows which crowns a landing has felled; the atlas does not)
-        gRoof = woodRoofAt(terrainDetailPosition(), smoothstep(0.2, 0.62, vExtra.w)) * U.uEarthLike * (1.0 - smoothstep(U.uSlopeLo,U.uSlopeHi, slope) * smoothstep(60.0, 160.0, viewDist))
+        gRoof = survey * woodRoofAt(terrainDetailPosition(), smoothstep(0.2, 0.62, vExtra.w)) * U.uEarthLike * (1.0 - smoothstep(U.uSlopeLo,U.uSlopeHi, slope) * smoothstep(60.0, 160.0, viewDist))
           * (1.0 - smoothstep(0.4375 * trees, trees, viewDist)) * (1.0 - 0.85 * scarClear * smoothstep(40.0, 140.0, viewDist));
       }
       // (on a temperate world the slot is the rainforest, not a blotch)
@@ -1867,11 +1914,11 @@ override distantLand: bool = false;
       let mineralScan = select(1.0 - iceSheet * 0.94, .24 + .21*vExtra.y + .32*smoothstep(.015,.16,slope), lunar);
 //#land
       // (they are of turf with stones in it, and of crags: a river's bar is neither)
-      let aerialK = U.uAerialReady * smoothstep(18.0, 110.0, viewDist) * mineralScan * (1.0 - 0.92 * smoothstep(0.08, 0.26, slope)) * (1.0 - cover.bar);
+      let aerialK = survey * U.uAerialReady * smoothstep(18.0, 110.0, viewDist) * mineralScan * (1.0 - 0.92 * smoothstep(0.08, 0.26, slope)) * (1.0 - cover.bar);
 //#old
-      let aerialK = U.uAerialReady * smoothstep(18.0, 110.0, viewDist) * mineralScan * (1.0 - 0.92 * smoothstep(0.08, 0.26, slope));
+      let aerialK = survey * U.uAerialReady * smoothstep(18.0, 110.0, viewDist) * mineralScan * (1.0 - 0.92 * smoothstep(0.08, 0.26, slope));
 //#end
-      if (aerialK > 0.001 && pixelMetres < 70.0) {
+      if (!flightLand && aerialK > 0.001 && pixelMetres < 70.0) {
         // Move scan colour and its normal together. Preserve the actual
         // footprint for the mip choice even when the flow bends locally.
         let qa = (scanChart + (reliefDrift * U.uScanFrame) * 0.65) * U.uScanPhase[2].w + U.uScanPhase[2].xyz;
@@ -1893,7 +1940,7 @@ override distantLand: bool = false;
           let coarse = aerialUnrepeated(2, ub, tileB, bx, by, fineK > 0.0);
           wide += coarse.color / max(U.uAerialMean[2], vec3f(0.02)) * k;
           if (fineK > 0.0) {
-            fine += textureSampleGrad(uAerialColor, uAerialColorSampler, qa.xy, 0, ax, ay).rgb / max(U.uAerialMean[0], vec3f(0.02)) * k;
+            fine += textureSampleGrad(uAerialColor, uAerialColorSampler, qa.xy, 0, ax * frame.viewport.y, ay * frame.viewport.y).rgb / max(U.uAerialMean[0], vec3f(0.02)) * k;
             let n = textureSampleGrad(uAerialDetail, uAerialDetailSampler, qa.xy, 0, ax, ay).rg * 2.0 - 1.0;
             relief += (vec2f(n.x, -n.y) * 0.55 + vec2f(-coarse.slope.y, coarse.slope.x)) * k;
           }
@@ -1922,7 +1969,7 @@ override distantLand: bool = false;
           wide += (vec3f(1.0) + mix(contrast, weathered * strength, rockK)) * k;
           if (fineK > 0.0) {
             let overhead = smoothstep(0.24, 0.82, abs(chartN.z));
-            let grain = textureSampleGrad(uAerialColor, uAerialColorSampler, qa.xy, 1, ax, ay).rgb;
+            let grain = textureSampleGrad(uAerialColor, uAerialColorSampler, qa.xy, 1, ax * frame.viewport.y, ay * frame.viewport.y).rgb;
             fine += mix(vec3f(1.0), grain / max(U.uAerialMean[1], vec3f(0.02)), overhead) * k;
             let n = textureSampleGrad(uAerialDetail, uAerialDetailSampler, qa.xy, 1, ax, ay).rg * 2.0 - 1.0;
             relief += (vec2f(n.x, -n.y) * (0.55 * overhead) + vec2f(-coarse.slope.y, coarse.slope.x) * coverage) * k;
@@ -1939,9 +1986,9 @@ override distantLand: bool = false;
       // ---- the same scans once more, laid half a kilometre wide: crags and
       // gullies look much alike at any size, and a mountainside several
       // kilometres off is otherwise past the reach of every other lay.
-      let vistaK = U.uAerialReady * mineralScan * smoothstep(500.0, 2200.0, viewDist)
+      let vistaK = survey * U.uAerialReady * mineralScan * smoothstep(500.0, 2200.0, viewDist)
         * (1.0 - smoothstep(110.0, 360.0, pixelMetres));
-      if (vistaK > 0.001) {
+      if (!flightLand && vistaK > 0.001) {
         let qv = scanChart * U.uScanPhase[3].w + U.uScanPhase[3].xyz;
         // Distort the far scan on exposed faces so its repeats cannot
         // line up with one another across a kilometre of steep rock.
@@ -2287,7 +2334,7 @@ override distantLand: bool = false;
     let faceN = normalize(vLocalNrm);
     let grazing = 1.0 - smoothstep(0.06, 0.30, abs(dot(normalize(terrainDetailPosition()), faceN)));
 //#land
-    let farK = U.uNearReady * U.uEarthLike * (1.0 - smoothstep(1200.0, 4200.0, viewDist));
+    let farK = survey * U.uNearReady * U.uEarthLike * (1.0 - smoothstep(1200.0, 4200.0, viewDist));
 //#old
     let farK = U.uNearReady * U.uEarthLike * (1.0 - smoothstep(2500.0, 9000.0, viewDist));
 //#end
@@ -3255,8 +3302,8 @@ override distantLand: bool = false;
     }
     let viewDistNrm = length(vViewPosition);
     let pixelMetresNrm = max(length(dpdx(vViewPosition)), length(dpdy(vViewPosition)));
-    let normalVertexFieldFade = 1.0 - smoothstep(4500.0, 24000.0, viewDistNrm);
-    if (normalVertexFieldFade > 0.001) {
+    let normalVertexFieldFade = surveyWeight(viewDistNrm) * (1.0 - smoothstep(4500.0, 24000.0, viewDistNrm));
+    if (!flightLand && normalVertexFieldFade > 0.001) {
       let locN = normalize(vLocalNrm);
       let refAxis = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(locN.y) < 0.9);
       let locT = normalize(cross(refAxis, locN));
@@ -3490,6 +3537,19 @@ ${SURFACE_LIGHTING_WGSL}
     reflectedLight.directDiffuse *= flecks;
     reflectedLight.directSpecular *= flecks;
   }
+  // Separate sun-facing slopes from skylit gullies before the atmosphere
+  // and snow-film response. The existing shadow maps still gate the sun.
+  let hillside = U.uEarthLike * (1.0-smoothstep(28000.0,96000.0,length(vViewPosition)));
+  let alpine = smoothstep(0.36,0.91,gSnowW);
+  // Fresh snow already returns most of the sunlight. Reserve headroom
+  // for the ridges and glints instead of boosting it like the exposed rock.
+  reflectedLight.directDiffuse *= 1.0+hillside*mix(0.32,-0.65,alpine);
+  reflectedLight.directSpecular *= 1.0-0.47*hillside*alpine;
+  reflectedLight.indirectDiffuse *= mix(vec3f(1.0),vec3f(0.73,0.80,0.93),hillside);
+  // Keep blue skylight in the shaded snow. Only the exposed snowpack
+  // loses a little of its diffuse fill, leaving bare rock alone.
+  let snowSun=hillside*alpine*smoothstep(0.04,0.62,dot(normalize(vLocalNrm),U.uCanopySun));
+  reflectedLight.indirectDiffuse *= 1.0-0.18*snowSun;
   ${lightIsolation}
   diffuseColor.a = 1.0;
   var fragColor = vec4f(reflectedLight.indirectDiffuse + reflectedLight.directDiffuse
@@ -3632,6 +3692,11 @@ export function portTerrainMaterial(material, planet) {
     // Both scan weights vanish beyond this distance. Other worlds use
     // different transitions and keep the regular fragment program.
     distantLand: land ? 4200 : 0,
+    get orbitalLand() { return planet.lod?._cameraClearance > 140000; },
+    get flightReach() {
+      const game = globalThis.wjm;
+      return land && game?.flight && !game.display?.film ? 850 : 0;
+    },
     gridShadowViewOnly: true,
     cascadeInvariant: true,
     code: !land ? terrainWGSL : planet.pal.mineral ? mineralWGSL : landWGSL,
@@ -3663,6 +3728,7 @@ export function portTerrainMaterial(material, planet) {
       const uniforms = { ...shader.uniforms, ...wood, uFilm: weatherFilm.uFilm,
         uAwning: weatherFilm.uAwning, uViewToHull: weatherFilm.uViewToHull };
       uniforms.uLandingPad = { value: landingPad };
+      uniforms.uFlightReach = { get value() { return desc.flightReach; } };
       uniforms.uGroundPage = { value: land?.params ?? zero };
       uniforms.uLand = { value: landColours(planet?.pal ?? {}) };
       Object.assign(uniforms, floweringUniforms(planet));

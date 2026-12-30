@@ -152,7 +152,7 @@ ${paneWater}
   let vShipUv = i.uv;
   let vViewPosition = i.viewPos;
   var diffuseColor = vec4f(U.diffuse, U.opacity);
-  if (U.hasMap > 0.5) { diffuseColor *= textureSample(mapTex, mapSampler, (U.mapTransform * vec3f(i.uv, 1)).xy); }
+  if (U.hasMap > 0.5) { diffuseColor *= textureSampleBias(mapTex, mapSampler, (U.mapTransform * vec3f(i.uv, 1)).xy, frame.viewport.x); }
   var shipFootprint: f32;
   var shipPanelBump: f32;
   var shipSlope: vec3f;
