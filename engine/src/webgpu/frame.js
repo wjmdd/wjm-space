@@ -180,6 +180,12 @@ export function installUnmigratedMaterialGuard(renderer) {
     const matched = lists?.scene === scene && lists.camera === camera
       && lists.mask === camera.layers.mask && lists.next === 'transparent';
     try {
+      // If the native passes own every material in this camera layer,
+      // three has no work. Keep clearing, hooks and mixed groups intact.
+      if (matched && !lists.threeDraw && globalThis.wjm?.flight && !renderer.autoClear &&
+          !scene.background && !scene.overrideMaterial && !renderer.xr?.isPresenting &&
+          scene.onBeforeRender === THREE.Object3D.prototype.onBeforeRender &&
+          scene.onAfterRender === THREE.Object3D.prototype.onAfterRender) return;
       hidden.hide(scene, matched ? lists.materialObjects : null);
       return render(scene, camera);
     } finally {
@@ -197,7 +203,7 @@ export function installUnmigratedMaterialGuard(renderer) {
       camera.updateWorldMatrix(true, false);
       renderer._updateCamera(camera);
       const world = owner.world ||= webgpuPort('world-renderer')(renderer);
-      world.time = performance.now() / 1000;
+      world.time = window.wjm?.display?.film?.seconds ?? performance.now() / 1000;
       if (!world.frameGroup) world.beginFrame(scene, camera);
       else world.updateLights(scene, camera);
       // The programs of the main view write its motion and masks too. An own set of
@@ -363,8 +369,12 @@ export class WebGPUFramePipeline {
         this.world.gpuTexture(output.texture), frameState, camera);
     // RCAS is only dispatched by the FSR fallback. A native resolve gets
     // its own edge-limited detail filter in the common full-resolution grade.
-    this.grade.uniforms.uDetail.value = nativeResolved ? this.fsrSharpness || 0 : 0;
-    if (nativeResolved) return output;
+    this.grade.uniforms.uDetail.value = nativeResolved && !window.wjm?.display?.film ? this.fsrSharpness || 0 : 0;
+    const light = nativeResolved && window.wjm?.display?.preserveLighting;
+    this.grade.uniforms.uCinema.value = Number(light === 3);
+    if (nativeResolved) {
+      return light ? this.post.keepLighting(read, output, current.jitterPixels, light) : output;
+    }
     upscaler.setSize(read.width, read.height, output.width, output.height, this.world.gpuTexture(output.texture));
     upscaler.dispatch({ color: this.world.gpuTexture(read.texture), motionVectors, reactiveMask,
       transparencyMask, depth, cameraNear: camera.near, cameraFar: camera.far,
@@ -625,7 +635,9 @@ export class WebGPUFramePipeline {
         context, timeEpoch, body: this.activePlanet, exposure: renderer.toneMappingExposure ?? 1,
       });
       if (!state.valid) this.post?.glare?.resetMeter();
-      state.current.deformationTime = performance.now() / 1000;
+      // Offline views can take hundreds of milliseconds per frame. Wind,
+      // shadow and velocity passes must use the same instant as the lens.
+      state.current.deformationTime = window.wjm?.display?.film?.seconds ?? performance.now() / 1000;
       if (temporal) {
         if (!state.valid) state.sequence = 0;
         const { width, height } = this.sceneTarget;
@@ -665,7 +677,7 @@ export class WebGPUFramePipeline {
         // The game camera is a scene child. Updating it a second time also
         // walks the attached cockpit, weapon and skydive hierarchies.
         if (!autoUpdate || camera.parent !== scene) camera.updateMatrixWorld();
-        this.world.time = present ? state.current.deformationTime : performance.now() / 1000;
+        this.world.time = present ? state.current.deformationTime : (window.wjm?.display?.film?.seconds ?? performance.now() / 1000);
         if (this.world.lights) this.world.lights.shadowTurn = temporal ? 5.588238 * (state.sequence % 64) : 0;
         // Lights and the sun shadow map for this camera, before any surface.
         this.world.beginFrame(this.scene, camera);
