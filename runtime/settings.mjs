@@ -1,4 +1,6 @@
-import {readGraphicsSettings,writeGraphicsSettings,graphicsRestartNeeded,sanitizeGraphicsSettings} from '../engine/src/graphics-settings.js';
+import {readGraphicsSettings,writeGraphicsSettings,graphicsRestartNeeded,initialGraphics} from '../engine/src/graphics-settings.js';
+import {encore} from './encore.mjs';
+import {switchFlight} from './flight-profile.mjs';
 
 const tiers={auto:'自动',performance:'性能',balanced:'均衡',high:'高',ultra:'极高'};
 const steps=['auto','performance','balanced','high','ultra'];
@@ -22,6 +24,24 @@ export class WorldSettings{
       h.toast('画面设置已应用',1150);
     }
     h.changed=true;
+  }
+  toggleFlight(){
+    const h=this.h,enable=!h.win.wjm.flight;
+    const quality=switchFlight(h.display,h.data.quality,enable);
+    if(quality===null){h.toast('无法切换，请检查 RTX Encore 配置文件',2500);return false}
+    if(quality!==h.data.quality)h.change('quality',quality);
+    if(this.live)h.live.ui.cb.onApplyGraphics(this.live.settings);
+    h.changed=true;
+    h.toast(enable?'实时飞行已启用   ·   按 F2 查看状态':'已恢复先前的画面设置',2300);
+    return true;
+  }
+  toggleNR(){
+    const h=this.h,work=encore.workload;
+    if(!encore.loaded||!work)return h.toast('请在 RTX Encore 菜单中切换神经渲染',2500);
+    const enabled=!work.enabled;
+    if(!encore.setWorkload({enabled}))return h.toast('无法保存神经渲染开关',2000);
+    h.display.invalidate();
+    h.toast(enabled?(h.display.state.quality?'已请求开启神经渲染   ·   F2 查看状态':'请先启用 DLSS 超分辨率或 DLAA'):'已请求关闭神经渲染',2000);
   }
   rows(page){
     const h=this.h,p=this.pending,to=page=>()=>h.enter(page);
@@ -51,9 +71,9 @@ export class WorldSettings{
       effect('环境光遮蔽','ao'),effect('辉光','bloom'),
       ['地形与植被','详细设置',to('detail')],
       ['画面锐度',p.sharpness+'%',dir=>this.apply({sharpness:Math.max(0,Math.min(100,p.sharpness+5*dir))})],
-      toggle('云层高精度采样',globalThis.wjm.fullClouds,v=>{
+      choices('体积云采样',{'0':'时序','1':'全精度','2':'电影'},String(globalThis.wjm.cloudMode),v=>{
         globalThis.wjm.setClouds(v);
-        h.toast(v?'极高体积云将使用高精度采样，帧率可能下降':'体积云已恢复时序采样',2000);
+        h.toast(['体积云已恢复时序采样','全精度追踪，帧率可能下降','电影采样保留高精度云层历史，减少每帧追踪的光线'][v],2200);
         h.changed=true;
       }),
       toggle('DLSS 联动云采样',globalThis.wjm.linkClouds,v=>{
@@ -61,7 +81,45 @@ export class WorldSettings{
         h.toast(v?'均衡与性能档减少体积云采样，高精度模式优先':'体积云采样只跟随场景预设',2300);
         h.changed=true;
       }),
-      ['恢复场景默认设置','自动',()=>{globalThis.wjm.setClouds(false);globalThis.wjm.setLinkClouds(true);this.apply(sanitizeGraphicsSettings())}],
+      h.display.community?['DLSS 5 NR  ·  RTX Encore',h.display.nrStatus+'   F10',()=>this.toggleNR()]:['DLSS 5 NR  ·  实验',h.display.nrStatus,()=>{
+        if(!h.display.setNR(!h.display.state.nr))h.toast(h.display.nrStatus,2200);
+        h.changed=true;
+      }],
+      ...(encore.loaded&&encore.workload?.after?[['神经渲染分辨率',h.display.nrScaleName,dir=>{
+        const height=h.display.state.height;
+        const available=[720,900,1080,0].filter(v=>v<height);
+        const target=advance(available,h.display.nrTarget,dir);
+        if(h.display.setNRTarget(target)){
+          h.toast((target?'神经渲染约 '+target+'p':'神经渲染跟随输出')+'   ·   超分和界面分辨率保持不变',2000);
+        }else h.toast('无法写入神经渲染分辨率',2000);
+      }]]:[]),
+      ...(encore.loaded&&encore.passes?[['神经渲染层数',encore.passes+' 层',dir=>{
+        const n=advance([1,2,3,4],encore.passes,dir);
+        if(encore.setPasses(n)){
+          h.display.invalidate();
+          h.toast('已请求 '+n+' 层，按 F2 查看运行状态',1700);
+        }else h.toast('无法保存神经渲染设置，请检查 RTX Encore 配置文件',3100);
+        h.changed=true;
+      }]]:[]),
+      ...(encore.loaded?[choices('神经渲染光影',{'0':'模型原图','1':'保留原色','2':'强对比','3':'电影'},String(globalThis.wjm.nrLight),v=>{
+        globalThis.wjm.setNRLight(Number(v));
+        h.changed=true;
+      })]:[]),
+      ['恢复场景默认设置',globalThis.wjm.qualityFirst?'极高':'自动',()=>{
+        if(globalThis.wjm.flight&&!this.toggleFlight())return;
+        if(encore.loaded&&encore.passes&&!encore.resetCinema()){
+          h.toast('无法恢复神经渲染预设，请检查 RTX Encore 配置文件',3100);
+          return;
+        }
+        if(encore.loaded){
+          globalThis.wjm.setNRLight(3);
+          if(encore.workload?.after)h.display.setNRTarget(0);
+        }
+        if(h.display.state.nr)h.display.setNR(false);
+        globalThis.wjm.setClouds(globalThis.wjm.qualityFirst?2:0);
+        globalThis.wjm.setLinkClouds(!globalThis.wjm.qualityFirst);
+        this.apply(initialGraphics());
+      }],
       ...(this.reboot?[['重启并应用画质','返回标题',to('restart')]]:[]),back];
     const {game,controls,audio}=h.prefs.get(),write=(group,key)=>val=>h.setting(group,key,val);
     const scale=(label,group,key,source,step=5)=>[label,source[key]+'%',dir=>write(group,key)(source[key]+dir*step)];

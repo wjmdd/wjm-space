@@ -1,6 +1,7 @@
 import './common.mjs';
 import {parentPort,workerData} from 'node:worker_threads';
 globalThis.self=globalThis;
+if(workerData.leaves)globalThis.wjmLeaf=(await import('./leaf-cache.mjs')).cachedLeaf(workerData.leaves);
 globalThis.location=new URL(workerData.url);
 globalThis.postMessage=(message,transfer)=>parentPort.postMessage(message,Array.isArray(transfer)?transfer:transfer?.transfer);
 globalThis.close=()=>process.exit(0);

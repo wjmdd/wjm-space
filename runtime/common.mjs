@@ -60,7 +60,9 @@ export class Worker {
   constructor(url,options){
     this.handlers={message:new Set(),error:new Set(),messageerror:new Set()};
     const u=localURL(url);
-    this.node=new Thread(new URL('./worker.mjs',import.meta.url),{workerData:{url:u.href,body:u.protocol==='blob:'?resolveObjectURL(u.href):null,type:options?.type},execArgv:[]});
+    const leaves=u.href===new URL('src/vegetation/leaf-maps-worker.js',engine).href && !globalThis.wjm?.opening?.skip
+      ? globalThis.wjm?.profile : undefined;
+    this.node=new Thread(new URL('./worker.mjs',import.meta.url),{workerData:{url:u.href,leaves,body:u.protocol==='blob:'?resolveObjectURL(u.href):null,type:options?.type},execArgv:[]});
     this.node.on('message',data=>this.emit('message',{type:'message',data,target:this}));
     this.node.on('error',error=>{
       console.error('Worker',String(url),error.stack);this.emit('error',{type:'error',message:error.message,error,target:this,preventDefault(){}});

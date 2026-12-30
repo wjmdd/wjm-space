@@ -109,7 +109,10 @@ export function platform({width=1280,height=720,params='',profile,backend='d3d12
   let ticket=0,callbacks=new Map(),timer=null;
   const schedule=()=>{
     if(timer!==null)return;
-    timer=setTimeout(()=>{
+    // The native swap chain and queue fences already pace active play.
+    // Use the check phase for the next turn, so IO and timers run first.
+    const refresh=globalThis.wjm?.flight && !globalThis.wjm?.display?.film && !win.document.hidden ? setImmediate : setTimeout;
+    timer=refresh(()=>{
       timer=null;
       const current=callbacks;callbacks=new Map();
       const time=performance.now();
@@ -149,6 +152,17 @@ export function platform({width=1280,height=720,params='',profile,backend='d3d12
     const src=surface(source.source);
     const w=extent.width??extent[0],h=extent.height??extent[1]??1;
     const x=source.origin?.x??source.origin?.[0]??0,y=source.origin?.y??source.origin?.[1]??0;
+    // Skia already stores the cockpit's solid-backed instruments as
+    // RGBA. Dawn takes ownership of the bytes before writeTexture returns.
+    // Do not unpremultiply a second copy of each 4 MiB atlas every refresh.
+    if(source.source.wjmOpaque && !x && !y && !source.flipY && w===src.width && h===src.height &&
+        src.data && dest.texture.format.startsWith('rgba8')) {
+      const pixels=source.source.wjmPixels??src.data();
+      if(pixels.byteLength===w*h*4) {
+        this.writeTexture(dest,pixels,{bytesPerRow:w*4,rowsPerImage:h},[w,h,1]);
+        return;
+      }
+    }
     let bitmap=src;
     if(!src.getContext||source.flipY){
       bitmap=createCanvas(w,h);const ctx=bitmap.getContext('2d');

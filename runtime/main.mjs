@@ -8,6 +8,10 @@ import {mkdirSync,existsSync} from 'node:fs';
 import {open} from 'node:fs/promises';
 import {gunzip} from 'node:zlib';
 import {promisify} from 'node:util';
+import {identifyNR} from './nr.mjs';
+import {encore} from './encore.mjs';
+import {flightSample} from './flight-sample.mjs';
+import {switchFlight} from './flight-profile.mjs';
 
 async function localModel(name){
   const file=await open(new URL('../engine/wjm/'+name,import.meta.url),'r');
@@ -37,8 +41,14 @@ export async function run(profile){
   const start=performance.now(),secs=()=>((performance.now()-start)*.001).toFixed(2)+'s';
   const stages=(n,msg)=>native.desktop(4,n,msg);
   const size=n=>Number.isInteger(+n)&&+n>=360&&+n<=8192?+n:0;
-  const init=native.desktop(0,size(options.width)||(verify?1280:0),size(options.height)||(verify?720:0),hidden,verify&&!hidden);
+  const width=size(options.width)||(verify?1280:0),height=size(options.height)||(verify?720:0);
+  const init=native.desktop(0,width,height,hidden,verify&&!hidden);
+  if(hidden&&(init.width!==width||init.height!==height)){
+    native.desktop(5);
+    throw Error(`Verification requested ${width}x${height}, received ${init.width}x${init.height}`);
+  }
   stages(4,'正在准备本地资源');
+  const check=encore.check??identifyNR(join(process.cwd(),'nvngx_dlssnr.dll'));
   const models=new Map();
   const localHull=verify&&options.public?[]:['titanium.wjm','titanium.maps','titanium.ao']
     .filter(name=>existsSync(new URL('../engine/wjm/'+name,import.meta.url)));
@@ -86,22 +96,46 @@ export async function run(profile){
   const {win,doc}=ctx;
   const {OpeningCache}=await import('./cache.mjs');
   globalThis.wjm=win.wjm;
+  win.wjm.mixForecast=native.mixForecast;
+  win.wjm.composeGrove=native.composeGrove;
+  // Keep the same voyage, controls and HUD in both builds. Only the image
+  // settings have separate defaults and persist independently.
+  const qualityFirst=win.wjm.qualityFirst=encore.installed;
+  const displayKey=win.wjm.displayKey=name=>
+    (qualityFirst&&['quality','clouds','linkClouds','nrLight','flight'].includes(name)?'wjm.rtx40.':'wjm.')+name;
   win.wjm.opening=new OpeningCache(join(profile,'world'),!!options.nocache);
   const saved=win.localStorage;
   const number=(name,fallback,max)=>{
-    const n=Number(options[name]??saved.getItem('wjm.'+name)??fallback);
+    const n=Number(options[name]??saved.getItem(displayKey(name))??fallback);
     return Number.isInteger(n)&&n>=0&&n<=max?n:fallback;
   };
-  win.wjm.fullClouds=!!number('clouds',0,1);
-  win.wjm.linkClouds=!!number('linkClouds',1,1);
+  // A benchmark uses its own slot. A launch shortcut applies the same
+  // reversible preset as the settings menu after the driver is ready.
+  // With an explicit DLSS quality, --flight is a one-run override. Do not
+  // replace that quality or overwrite the saved reversible menu profile.
+  const sessionFlight=options.flight==='1'&&options.quality!==undefined;
+  win.wjm.flight=sessionFlight||(verify?!!number('flight',0,1):saved.getItem(displayKey('flight'))==='1');
+  win.wjm.preferRenderThread=enabled=>native.desktop(11,enabled);
+  win.wjm.preferRenderThread(win.wjm.flight);
+  const flightLaunch=!verify&&options.flight==='1'&&!win.wjm.flight;
+  // Preserve the saved 0 (temporal) and 1 (full) choices.
+  win.wjm.cloudMode=number('clouds',qualityFirst?2:0,2);
+  win.wjm.fullClouds=win.wjm.cloudMode!==0;
+  win.wjm.nrLight=number('nrLight',qualityFirst?3:2,3);
+  win.wjm.setNRLight=value=>{
+    win.wjm.nrLight=value;
+    saved.setItem(displayKey('nrLight'),String(value));
+  };
+  win.wjm.linkClouds=!!number('linkClouds',qualityFirst?0:1,1);
   win.wjm.setLinkClouds=enabled=>{
     win.wjm.linkClouds=!!enabled;
-    saved.setItem('wjm.linkClouds',enabled?'1':'0');
+    saved.setItem(displayKey('linkClouds'),enabled?'1':'0');
     view.invalidate();
   };
-  win.wjm.setClouds=enabled=>{
-    win.wjm.fullClouds=!!enabled;
-    saved.setItem('wjm.clouds',enabled?'1':'0');
+  win.wjm.setClouds=mode=>{
+    win.wjm.cloudMode=Number(mode);
+    win.wjm.fullClouds=win.wjm.cloudMode!==0;
+    saved.setItem(displayKey('clouds'),String(win.wjm.cloudMode));
   };
   win.wjm.restart=()=>exit(true);
   win.wjm.hasTitanium=localHull.length===3;
@@ -114,7 +148,16 @@ export async function run(profile){
     gamePrefs.set({...prefs,display:{...prefs.display,fullscreen:false}});
   }
   stages(9,'正在初始化 Direct3D 12 和 NVIDIA Streamline');
-  view=await new Presentation(ctx,{quality:number('quality',1,4),frames:number('frames',1,5),root:logroot,debug:!!options.debug}).init();
+  const nrCheck=await check;
+  const nr=!encore.installed&&!!number('nr',Number(nrCheck==='verified'),1);
+  const nrStrength=Number.isFinite(+options.nrStrength)?Math.min(1,Math.max(0,+options.nrStrength)):.65;
+  console.log('DLSS-NR',nrCheck,'native requested',nr,'external',encore.loaded,'native strength',nrStrength);
+  const previousQuality=number('quality',qualityFirst?4:1,4);
+  view=await new Presentation(ctx,{quality:flightLaunch?2:previousQuality,frames:number('frames',1,5),root:logroot,debug:!!options.debug,nr,nrCheck,nrStrength}).init();
+  if(flightLaunch&&switchFlight(view,previousQuality,true)===null){
+    console.warn('Flight profile unavailable, retaining previous settings');
+    view.configure({quality:previousQuality});
+  }
   if((!verify||options.audio)&&!options.mute)try{
     const {AudioContext}=await import('node-web-audio-api');
     globalThis.AudioContext=win.AudioContext=AudioContext;
@@ -134,7 +177,9 @@ export async function run(profile){
   controls=new Input(ctx,view,overlay,{exit,hidden});
   win.wjm.capture=capture;
   let prev=0,progress=14,lastGate=0;
+  const pacing=!verify&&win.wjm.flight?flightSample():null;
   const logState=()=>{
+    if(pacing)console.log('[flight '+secs()+']',JSON.stringify(pacing.read(win.NMS,native.desktop(12))));
     const s=native.screen(4);
     console.log('[D3D12 '+secs()+']',win.NMS?.state,native.desktop(10)?'focused':'in background',JSON.stringify(s));
   };
@@ -156,6 +201,7 @@ export async function run(profile){
       return;
     }
     if(!started){
+      if(pacing)view.onWorldFrame=pacing.frame;
       started=true;prev=now;console.log('[ready '+secs()+']',api.state,doc.body.className,JSON.stringify(ctx.gpu.stats()));
       console.log('[cache] ready',win.wjm.opening.hits,win.wjm.opening.misses,win.wjm.opening.bytes);
       ctx.save();

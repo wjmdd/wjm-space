@@ -1,7 +1,9 @@
 import {Ink,ice,teal,white,pale,muted,amber,line,num,mono,ui,clamp,dist,speed} from './ink.mjs';
 import {Atlas} from './atlas.mjs';
 import {FlightInk} from './flight-ink.mjs';
+import {FlightRaster} from './flight-raster.mjs';
 import {flight,surface} from './readouts.mjs';
+import {visor,visorPrompt,visorTarget} from './visor.mjs';
 import {HangarDesk} from './fleet.mjs';
 import {landmarks} from '../engine/wjm/landmarks.js';
 
@@ -45,7 +47,7 @@ export class Hud extends Ink {
     this.changed=true;
   }
   change(key,value){
-    this.win.localStorage.setItem('wjm.'+key,String(value));
+    this.win.localStorage.setItem(this.win.wjm.displayKey(key),String(value));
     this.changed=true;
     setImmediate(()=>{
       this.display.configure({[key]:value});
@@ -87,6 +89,7 @@ export class Hud extends Ink {
       ['镜头振动',yes(game.cameraShake),()=>this.setting('game','cameraShake',!game.cameraShake)],
       ['主音量',audio.master+'%',range('audio','master',audio.master,5)],
       ['性能显示',yes(this.perf),()=>this.toggleStats()],
+      ['实时飞行',this.win.wjm.flight?'开  ·  恢复原设置':s.srSupported?'启用  ·  均衡 M':'启用',()=>this.worldSettings.toggleFlight()],
       ['场景画质',this.worldSettings.reboot?'待重启':'图形设置',()=>this.enter('graphics')],
       ['游戏与手柄','详细设置',()=>this.enter('game')],
       ['返回','Esc',()=>this.enter('')]
@@ -167,6 +170,9 @@ export class Hud extends Ink {
   key(code,pressed,repeat,mod){
     const scene=this.screen();
     if(pressed&&!repeat&&code==='F2'){this.toggleStats();return true}
+    if(pressed&&!repeat&&code==='F10'&&this.display.community&&this.worldSettings){
+      this.worldSettings.toggleNR();return true;
+    }
     if(pressed&&!repeat&&code==='F12'){void this.capture();return true}
     if(scene==='loading')return true;
     if(pressed&&!repeat&&code==='F6'&&(scene==='home'||scene==='pause'&&this.canVisit)){this.enter('excursion');return true}
@@ -310,6 +316,7 @@ export class Hud extends Ink {
     this.text(text,this.cx,y+1,18,color,'center',ui,500,w-27);
   }
   label(x,y,title,subtitle,color=ice){
+    if(this.onGlass)return visorTarget(this,x,y,title,subtitle,color);
     this.diamond(x,y,11,color,1.5);this.diamond(x,y,2.5,color,0);
     const right=x<this.W-256,side=right?'left':'right',tx=x+(right?23:-23);
     this.text(title,tx,y-9,17,white,side,ui,600);
@@ -319,12 +326,28 @@ export class Hud extends Ink {
     if(this.show('destination-marker')){
       const style=this.id('destination-marker').style;
       const x=parseFloat(style.left)/this.unit,y=parseFloat(style.top)/this.unit;
-      if(Number.isFinite(x+y))this.label(x,y,this.val('destination-marker-name'),this.val('destination-marker-distance'));
+      if(Number.isFinite(x+y)){
+        const title=this.val('destination-marker-name'),distance=this.val('destination-marker-distance');
+        const bounded=this.onGlass || (title.length<=16 && distance.length<=16);
+        if(bounded)this.c.region?.(x-384,y-67,768,134);
+        this.label(x,y,title,distance);
+        if(bounded)this.c.endRegion?.();
+      }
     }
   }
   hudFlight(info,state){
     const {W,H,cy,cx}=this;
     const carrier=info.carrier;
+    if(info.shipView.panoramic){
+      this.onGlass=true;
+      try{
+        visor(this,info,state);
+        this.marker();
+        flight(this,info,state);
+        carrier?.draw?.(this);
+      }finally{this.onGlass=false}
+      return;
+    }
     const active=carrier?.active;
     const readout=info.ui.shipHud;
     const V=active?info.nav.vel.length():(readout?.speed??info.nav.vel.length()),alt=info.nearestAlt;
@@ -333,12 +356,16 @@ export class Hud extends Ink {
     const l=52,r=W-52,y=H-99;
     this.gradient(0,H-190,W,190,['rgba(0,8,17,0)','rgba(1,12,23,.66)'],true);
     this.shadow(5);
+    this.c.region?.(0,H-195,385,183);
     this.track(active?'VELOCITY   /   航速':'SPEED   /   速度',l,y-35,13,ice,1.6);
     this.text(vel.trim()&&vel.trim()!=='—'?vel:speed(V),l,y,32,white,'left',num,500);
     this.progress(l,y+26,190,active?Math.abs(carrier.throttle||0):clamp(V/Math.max(1,readout?.speedLimit||3000),0,1),ice,2.5);
+    this.c.endRegion?.();
+    this.c.region?.(W-420,H-195,420,183);
     this.track('ALTITUDE   /   高度',r,y-35,13,ice,1.6,'right');
     this.text(elevation.trim()&&elevation.trim()!=='—'?elevation:dist(alt),r,y,32,white,'right',num,500);
     this.text(info.nearest?.name||'',r,y+30,16,pale,'right');
+    this.c.endRegion?.();
     if(this.show('crosshair')||active)this.point(cx,cy);
     this.marker();
     flight(this,info,state);
@@ -350,24 +377,27 @@ export class Hud extends Ink {
     if(!info)return;
     const state=this.api.state,carrier=info.carrier,active=carrier?.active,d=info.departure,view=info.shipView;
     const pilot=['space','warp','landing','takeoff','landed'].includes(state);
+    const glass=pilot&&view.panoramic;
     if(info.photoMode?.active){this.photography?.paint();return}
     if(this.doc.body.classList.contains('hud-cloaked')||this.doc.body.classList.contains('hide-hud'))return;
     const body=info.nearest?.name||this.val('sys-name');
     const title=d?d.port.site.name+'   /   '+d.bay.id:active?carrier.hull.name+'   /   超级航母':pilot||state==='shipwalk'?'HALCYON  VII':body;
     const line2=d?(states[state]||'')+'   ·   '+(d.port.planet?.name||''):pilot?(body+'   /   '+(states[state]||state)):(states[state]||state);
     // Fade across both axes to avoid a hard horizon on snow and clouds.
-    this.c.save();
-    this.c.scale(1,.38);
-    const shade=this.c.createRadialGradient(109,130,0,109,130,328);
-    shade.addColorStop(0,'rgba(2,10,20,.66)');
-    shade.addColorStop(.5,'rgba(2,10,20,.34)');
-    shade.addColorStop(1,'rgba(2,10,20,0)');
-    this.rect(0,0,439,461,shade);
-    this.c.restore();
-    this.shadow(5);this.mark(72,62,.71);
-    this.text(title,113,49,20,white,'left',ui,600,305);
-    this.text(line2,113,78,15,pale);
-    this.shadow(0);
+    if(!glass){
+      this.c.save();
+      this.c.scale(1,.38);
+      const shade=this.c.createRadialGradient(109,130,0,109,130,328);
+      shade.addColorStop(0,'rgba(2,10,20,.66)');
+      shade.addColorStop(.5,'rgba(2,10,20,.34)');
+      shade.addColorStop(1,'rgba(2,10,20,0)');
+      this.rect(0,0,439,461,shade);
+      this.c.restore();
+      this.shadow(5);this.mark(72,62,.71);
+      this.text(title,113,49,20,white,'left',ui,600,305);
+      this.text(line2,113,78,15,pale);
+      this.shadow(0);
+    }
     if(pilot)this.hudFlight(info,state);
     else if(this.show('crosshair')||d||state==='shipwalk'){this.shadow(4);this.ring(cx,cy,2.3,white,0);this.shadow(0)}
     if(state==='walk')surface(this,info);
@@ -382,7 +412,11 @@ export class Hud extends Ink {
     if(this.show('time-warp-indicator'))msg='';
     if(!active&&!carrier?.inRange&&!carrier?.approaching&&msg){
       if(state==='space'&&msg.length>85)msg='[W/S] 推进与反推    [Shift] 加力    [X] 制动    [G] 巡航    [M] 星图    [V] 视角    [F1] 操作指南';
-      this.notice(msg,pilot?H-45:H-81);
+      if(glass){
+        if(d&&state==='landed')msg='[W]  启动离港      [F]  离座';
+        if(state==='space'&&msg.length>48)msg=this.prefs.get().game.hints==='always'?'[F1]  操作指南':'';
+        visorPrompt(this,msg);
+      }else this.notice(msg,pilot?H-45:H-81);
     }
     if(this.show('arrival-title')){
       this.shadow(6);
@@ -433,17 +467,50 @@ export class Hud extends Ink {
     for(let i=0;i<3;i++)this.diamond(202+i*14,this.H-66,2.4,'rgba(159,223,245,'+(.6+.4*Math.sin(t*.005-i))+')',0);
     this.c.restore();
   }
+  // Leave room below the live statistics for the flight or surface readout.
+  get statsBottom(){
+    if(!this.perf)return 0;
+    const flight=this.screen()==='play'&&!this.live?.departure;
+    return 26+(flight?99:69)+(this.data?.nr||this.display.community?27:0)+(this.data?.vramBudgetMiB?27:0);
+  }
   stats(s){
     const x=this.W-392;
     const flight=this.screen()==='play'&&!this.live?.departure;
-    this.rect(x,26,360,flight?99:69,'rgba(2,10,20,.79)');
-    this.text(Math.round(s.fps)+'  渲染帧     '+Math.round(s.displayFPS)+'  显示帧',x+17,47,18,white,'left',num,500);
+    const showNR=s.nr||this.display.community;
+    this.rect(x,26,360,this.statsBottom-26,'rgba(2,10,20,.79)');
+    if(showNR){
+      const count=this.display.passCount;
+      const detail=this.display.community?(count?'设定 '+count+' 层'+(this.display.nrPercent?' · '+this.display.nrPercent+'%':''):'RTX Encore'):s.nrCalls+' 帧';
+      this.text('DLSS 5 NR    '+this.display.nrStatus+'    '+detail,x+17,flight?130:103,14,ice,'left',ui,400,329);
+    }
+    if(s.vramBudgetMiB){
+      const used=Math.round(s.vramUsedMiB),budget=Math.round(s.vramBudgetMiB);
+      const pressure=used>=budget?'超出预算':used>=.92*budget?'接近上限':'进程 / 预算';
+      this.text('显存    '+used+' / '+budget+' MiB     '+pressure,x+17,this.statsBottom-21,14,
+        used>=.92*budget?amber:pale,'left',ui,400,329);
+    }
+    this.text(Math.round(s.worldFPS??s.fps)+'  渲染帧     '+Math.round(s.displayFPS)+'  显示帧',x+17,47,18,white,'left',num,500);
     if(flight){
       const tier={performance:'性能',balanced:'均衡',high:'高',ultra:'极高'}[this.live?.graphics?.tier]||'';
       this.text(tier+'     '+s.sceneWidth+'×'+s.sceneHeight+'    '+this.solarTime(),x+17,104,14,pale,'left',ui,400,329);
     }
     const status=s.fg?(s.badFrames||!s.generated||s.displayFPS<=s.fps*1.04?'FG 待机':'FG ×'+(s.fg+1)):'FG 关';
-    this.text(modes[s.quality]+'     '+status+'     '+(s.reflex?'Reflex     ':'')+s.width+'×'+s.height,x+17,76,15,ice,'left',num,400,329);
+    this.text(modes[s.quality]+(s.quality?' M':'')+'     '+status+'     '+(s.reflex?'Reflex     ':'')+s.width+'×'+s.height,x+17,76,15,ice,'left',num,400,329);
+  }
+  prepareFlight(now,data){
+    if(!this.flightInk||this.screen()!=='play'||this.live?.arrival||this.live?.photoMode?.active)return false;
+    this.raster??=new FlightRaster();
+    this.early=true;
+    try{this.readyPixels=this.paint(now,data,0,false)}
+    finally{this.early=false}
+    this.readyInk=this.flightInk;
+    return true;
+  }
+  finishFlight(){
+    this.readyInk?.complete();
+    const pixels=this.readyPixels;
+    this.readyPixels=null;this.readyInk=null;
+    return pixels;
   }
   paint(now,data,frameNo,loading){
     const s=this.screen();
@@ -463,8 +530,8 @@ export class Hud extends Ink {
     if(!this.changed&&!!this.toastVisible===toast&&now-this.lastDraw<(s==='home'||s==='pause'||settingPages.has(s)?this.perf?280:900:s==='splash'?38:s==='play'&&!this.live?.photoMode?.active?15:0))return null;
     this.changed=false;this.lastDraw=now;this.toastVisible=toast;
     const real=this.c;
-    if(s==='play'&&!loading&&this.api.state==='space'&&!this.live?.photoMode?.active&&!blank){
-      if(this.flightInk?.real!==real)this.flightInk=new FlightInk(real);
+    if(s==='play'&&!loading&&!this.live?.arrival&&!this.live?.photoMode?.active&&!blank){
+      if(this.flightInk?.real!==real)this.flightInk=new FlightInk(real,this.unit,this.canvas.width,this.canvas.height);
       this.c=this.flightInk;
     }else this.flightInk=null;
     const c=this.c,w=this.W,h=this.H;
@@ -487,11 +554,15 @@ export class Hud extends Ink {
       this.notice(this.val('time-warp-label')+'   ·   '+this.val('time-warp-rate')+'    [Esc] 中止',h-102,ice);
     }
     if(s==='play'&&!this.live?.photoMode?.active)this.entry(now);
-    if(this.perf)this.stats(data);
+    if(this.perf){
+      c.region?.(w-410,0,410,this.statsBottom+24);
+      this.stats(data);
+      c.endRegion?.();
+    }
     if(toast&&!this.live?.photoMode?.uiHidden)this.notice(this.message,119,ice);
     c.restore();
     this.c=real;
-    if(this.flightInk&&!this.flightInk.flush())return null;
-    return this.canvas.data();
+    if(this.flightInk&&!this.flightInk.flush(this.early?this.raster:null))return null;
+    return this.flightInk?.patches??this.canvas.data();
   }
 }
