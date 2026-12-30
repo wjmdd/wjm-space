@@ -42,7 +42,7 @@ pwsh -File tools/attach-assets.ps1 -Upstream ..\Deep-Space
 ## 从天阙港出发
 
 1. 回车进入菜单，开始游戏。开场可按住空格跳过。沿 A01 机库向前，Shift 加 W 快走。靠近坡道用 F 开门，登上小船，走到驾驶座旁按 F，坐稳后按 W 起飞。
-2. 离港后按 T 引导接近天衡级。双舰时在小船上按 F9 切换引导目标。距离舰体 1.5 km 内按 B 登舰，再按 B 回到小船。小船支持舱内和跟随视角。旗舰提供三档外部视角，V 切换，右键拖动与滚轮观察舰体。
+2. 离港后按 T 引导接近天衡级。双舰时在小船上按 F9 切换引导目标。距离舰体 1.5 km 内按 B 登舰，再按 B 回到小船。V 切换小船的第一人称与跟随视角。入座后第一人称只保留曲面玻璃、下缘细框与飞行投影，按 H 可隐藏界面。离座后恢复舱内行走。旗舰提供三档外部视角，V 切换，右键拖动与滚轮观察舰体。
 3. W 和 S 控制推力，Shift 加力，X 制动，A 和 D 偏航，Q 和 E 滚转。旗舰转向和减速有明显滞后，请提前留出距离。G 启动曲速，预热约 6.5 秒后继续加速，再按 G 退出。
 4. M 打开星图，选择另一星系并用 X 设航线。回到飞行界面点按 J 充能约 8 秒后跳跃，蓄能中再按可取消。靠近行星和空间站时注意安全区提示。
 5. F1 操作，Esc 暂停，P 摄影，F2 性能，F11 全屏，F12 截图。存档、设置、截图与日志位于 `%LOCALAPPDATA%\wjm-space`。画面异常时可从命令行用 `wjm-space.exe --quality=0 --frames=0 --width=1280 --height=720` 排查。
@@ -50,9 +50,72 @@ pwsh -File tools/attach-assets.ps1 -Upstream ..\Deep-Space
 ## 架构与状态
 
 - Win32 窗口、原生 D3D12 设备、DXGI 交换链、Dawn/Tint、DXC、Streamline、Skia 界面。原项目 JavaScript 模拟、Three.js 场景和 WGSL 材质由内嵌 V8 运行，着色器通过原生后端编译。程序保留 WebGPU 风格接口。
-- 默认请求 DLSS 超分、帧生成和 Reflex。可用倍数取决于设备和驱动。请以 F2 运行状态和日志为准。当前验证机为 RTX 4080 Laptop，实际验证范围为 2×。未接入 DLSS 5。
+- 默认请求 DLSS 超分、帧生成和 Reflex。可用倍数取决于设备和驱动。在 RTX 4080 Laptop 验证了 2× 帧生成。该机器上的标准版原生 NR 路径会回退，独立的 RTX Encore 测试版已验证 A、B 网络。
 - 离线运行，未随包提供上游受限音乐、在线电台或远端素材。远端材质使用原有本地回退。不同 GPU 的兼容性、首次进入复杂地貌的帧时间、长时间存档与全部交互仍需扩大测试。
 - 开发目录中执行 `tools\direct.cmd` 构建原生模块，`runtime\node.exe runtime\pack.mjs` 构建启动程序，`runtime\node.exe tools\package.mjs` 组装独立测试目录，追加 `--validate` 校验发行清单。构建依赖仅保留在开发目录。
 - 自动驾驶回归可执行 `wjm-space.exe --verify --visible --cinema --extend=transfer --flight=engines --audio`，使用独立的测试状态，截图保存在工作副本的 artifacts 文件夹。测试窗口会在完成时关闭。
+
+## 飞行性能与可复现测试
+
+`wjm-space.exe --flight --quality=3 --frames=0 --noEncore --nr=0 --clouds=0 --linkClouds=1` 启动一次前台试玩。DLSS 超分使用性能档，向驱动请求预设 M。驱动最终选用的模型以运行环境为准。此命令关闭神经渲染和帧生成。请用 F2 和本地日志核对输出尺寸、内部尺寸、渲染帧和显示帧。
+
+实时飞行会改变画质和调度。它保留植被密度，缩短精细叶片范围，调整树种变体数量、地形细分、间接光照、阴影级联和体积云追踪。电影采样、手动低档与普通极高档另有设置。当前优化还覆盖地表预取、原生批量绘制、仪表线程、云图混合和树叶缓存。交互式飞行的 `[flight]` 日志统计真实渲染帧的间隔。p95 等分位使用毫秒直方图，最高桶为 512 ms。max 记录未截断的最长间隔。载具和视角取该段末尾状态。
+
+以下 PowerShell 命令在已装好场景资产和驱动的目录运行，使用单独测试槽。一次只运行一条，等待进程退出。
+
+```powershell
+$common = @('--verify','--flight','--quality=3','--frames=0','--nr=0','--noEncore','--baseline','--clouds=0','--linkClouds=1','--width=3440','--height=1440','--audio','--usePerf')
+Start-Process .\wjm-space.exe -Wait -WindowStyle Hidden -ArgumentList ($common + @('--scenario=focus','--extend=flight-course','--small','--warm=2900','--slot=lowFlight','--tag=lowFlight'))
+Start-Process .\wjm-space.exe -Wait -WindowStyle Hidden -ArgumentList ($common + @('--scenario=rover-course','--warm=2400','--slot=roverCab','--tag=roverCab'))
+Start-Process .\wjm-space.exe -Wait -WindowStyle Hidden -ArgumentList ($common + @('--scenario=rover-course','--chase','--warm=2400','--slot=roverChase','--tag=roverChase'))
+Start-Process .\wjm-space.exe -Wait -WindowStyle Hidden -ArgumentList ($common + @('--scenario=focus','--extend=flight-course','--orbitOnly','--warm=2900','--slot=orbit','--tag=orbit'))
+Start-Process .\wjm-space.exe -Wait -WindowStyle Hidden -ArgumentList ($common + @('--entryCourse','--slot=depart','--tag=depart'))
+```
+
+结果写入 `artifacts`。比较同一镜头的 `base`、`p95ms`、`stalls100ms`、行驶距离及显存峰值。低空段另记相对地形高度。基准要求实际调用超分，检查帧生成和 NR 处于关闭状态。首轮编译、功耗、其他程序和地形加载均会影响结果。多次交替测量，另做长时间实机回归。
+
+## DLSS 5 神经渲染实验
+
+### 标准版
+
+Windows 版本通过 Streamline 已初始化的 NGX 会话请求 D3D12 功能 18。当前 SDK 仍将这个编号标为保留项，参数兼容性需要按运行库、驱动和 GPU 实测。[NVIDIA 支持说明](https://www.nvidia.com/en-eu/geforce/news/dlss-5-3d-guided-neural-rendering/) 列出了 RTX 50 系列台式机和笔记本。游戏不会下载运行库、安装驱动或替换超分 DLL。
+
+- 若已获准使用兼容的 `nvngx_dlssnr.dll`，可将其放在 `wjm-space.exe` 同目录。程序按 [运行库识别表](runtime/nr.mjs) 核对文件大小和 SHA-256。未找到文件时默认关闭。通过校验时默认尝试开启，之后以设置为准。
+- 在“场景画质”切换“DLSS 5 NR · 实验”。命令行可用 `--nr=0` 禁用或 `--nr=1 --nrStrength=0.65` 请求启用，强度范围 0 到 1。超分和帧生成各自独立。
+- 场景调色完成后送入无界面的颜色图和运动向量。仅在 NGX 评估成功时将输出送去合成界面和生成帧。按 F2 查看状态和累计处理帧数。确认生效需要看到“运行中”且帧数持续增长。
+- 排查时查看 `%LOCALAPPDATA%\wjm-space\logs\engine.log` 的 `nrStatus`、`nrCalls`、`nrShown` 和退出后的 `graphics.log` 中的 `NR:`。在 RTX 4080 Laptop 和 616.56 驱动上，310.8.0 和 310.9.16 都返回 `0xBAD0000B`，保留原渲染结果。没有在支持设备上完成实际推理或画质验证。
+- 运行 `runtime\node.exe tests/nr-runtime.mjs` 测试文件识别和状态显示。用独立存档执行 `wjm-space.exe --verify --visible --public --scenario=focus --extend=nr --slot=nrQa --nr=1` 验证登舰、连续处理、关闭和重启。该测试在无成功推理时会失败。另加 `--expectFallback` 可专门检查失败时的正常渲染。
+
+### RTX 40 系本地画质测试版
+
+本地独立目录 `rtx40` 通过可选的应用内模块使用 [RTX Encore 2.8.0](https://github.com/SilyNoMeta/rtx-encore/releases/tag/v2.8.0)。这是社区兼容性实验。标准包不含该模块、插件和 NR 运行库。商用及再分发前须另行核对各组件的许可。
+
+- 本机已安装完整的 `rtx40` 目录时，在根目录放置空文件 `cinema.local`，双击根目录的 `wjm-space.exe` 即可启动电影画质版。也可使用参数 `--cinema` 或直接运行 `rtx40\wjm-space.exe`。根目录启动时加 `--standard` 可使用标准版。根目录的后台验证默认走标准版，使用 `--verify --cinema` 可验证电影画质版并等待子进程结束。
+- 电影画质版首次默认使用 DLAA、极高场景预设和电影体积云，关闭动态降质。场景和超分画质选择独立保存，航程、输入和帧生成偏好与标准版共用。
+- “系统设置 → 场景画质 → 体积云采样”提供“电影”“全精度”和“时序”。电影模式按全精度网格宽高的 80% 追踪，四帧轮换采样位置，保留全精度历史缓冲。每帧约少追踪 36% 的光线，快速转向或镜头切换时细节可能短暂变软。需要检查单帧云层细节时可选择全精度。
+- 本机使用 A 网络，重建后按输出分辨率处理。三层均为电影风格，强度依次为 2.00、1.30、0.86，局部色调为 1.64、0.28、0.08，局部结构为 1.08、0.72、0.42。可选第四层的强度为 0.56，局部色调为 0，局部结构为 0.22。叠层可能带来局部偏色、光晕或闪烁，也会增加耗时和显存占用。
+- “系统设置 → 场景画质”可调 1 至 4 层。画质版的默认锐度为 15%。神经渲染光影可选“模型原图”“保留原色”“强对比”和“电影”。电影模式在场景线性 HDR 空间保留明暗对比，限制色偏，减弱装甲接缝和植被的边缘增强。已保存的画质选择优先。“恢复场景默认设置”可重新应用三层电影预设和 15% 锐度，且会一并重置其他场景画质选项。
+- 在主菜单进入“实景试飞”，F7 隐藏试飞界面。F2 查看当前进程的 NR 状态与设定层数。层数是向插件请求的数量，实际运行情况需核对插件日志的每一层。Ctrl+Alt+N 切换 NR。启动参数 `--noEncore` 跳过插件加载，保留画质设置。
+- 本地安装尘世级素材后，在测试目录运行 `wjm-space.exe --verify --scenario=focus --extend=layers --hull=titanium --slot=helTest --width=1920 --height=1080`，可核对实际使用的 10 km 舰体及 13 个喷口，在后台采集三个固定机位。后台模式不检查帧生成。
+- 后台原生 4K 验证可将上面的尺寸改为 `--width=3840 --height=2160`，使用新测试槽并加上 `--expectCinema`。地表场景使用 `wjm-space.exe --verify --scenario=excursion --slot=landCinemaUHD --tag=landCinemaUHD --places=canopy,ridge,reed --expectUltra --expectCinema --width=3840 --height=2160`。测试检查三层设定、电影光影、锐度和实际分辨率。体积云的采样网格另有约 495 万像素的上限。后台验证可超过显示器尺寸，平时启动窗口尺寸不变。
+- 本机插件路径禁用原生 NR，日志中原生 `nrCalls` 为 0 属于预期。请核对 `[encore] NR` 和 `rtx-encore-logs/rtx-encore-status.json` 的进程号、`neuralRendering.state` 和 `network`。加载失败时游戏仍可使用自带的超分和帧生成。
+- 开发验证可在独立测试目录运行 `wjm-space.exe --verify --visible --slot=nrMax --scenario=excursion --expectUltra --width=1920 --height=1080`。使用全新的测试槽可检查默认画质、云层网格、当前进程 NR 激活状态和航程保护。
+
+### 后台拍摄与验证
+
+本机已安装 RTX 40 系画质版时，可在项目根目录运行以下命令。每次拍摄使用新的 `--slot` 名称，避免覆盖已有帧。第一条命令验证入座、离港、转头、隐藏 HUD 和来回切换视角。第二条命令在瑞亚星沿雪山航线拍摄。
+
+```powershell
+.\wjm-space.exe --verify --cinema --extend=glass --slot=GlassDemo --expectCinema --width=1920 --height=1080
+.\wjm-space.exe --verify --cinema --scenario=focus --small --extend=cinematography --slot=RidgeDemo --reel=ridge --frames=0 --clouds=1 --width=3840 --height=2160
+```
+
+拍摄按 60 Hz 推进镜头，关闭帧生成。每帧检查 DLAA 场景尺寸、三层 NR 设置、评估计数和写入字节数。插件实际每层的处理尺寸与参数可查 `rtx40/rtx-encore-logs/rtx-encore.log`。输出在 `rtx40/artifacts/<slot>`，含 `takes.json` 和从 `0000.rgba` 开始的 RGBA8 序列。原雪山镜头 `ridge` 有 326 帧，约占 10.8 GB。勘景可加 `--scout` 并用 1280 × 720，普通航线保存首尾两张 PNG，第一人称拉升航线保存八个时点。镜头和时长见 [拍摄脚本](tests/cinematography.mjs)。
+
+#### 拍摄经验
+
+- 先定节奏和机位。开场贴近水面，借小船掠过林海建立尺度，再从高空斜俯拍戈壁和雪山。把第一人称冲出大气层作为节奏转折，风噪退去后再展开行星、空间站和旗舰全景。
+- 雪山可从海拔约 10 公里、距山脊约 15 公里处开始勘景，戈壁可先试离地约 6 公里。前景保留云隙，中景保留山脊，远景露出海岸或地平线。穿云时检查云底、云侧和云顶的连续变化，防止整段被云遮住。
+- 上版 4K60 在运动中出现闪烁和疑似撕裂。时间戳连续无法排除画面内部的问题。相机和植被形变应使用同一个采样时钟。检查运动补偿后的明暗跳变、相邻行错位、地形细节切换和云层历史失效，再按原速、慢速和逐帧复查。新版只做过低分辨率勘景，4K 云层采样与运动稳定性尚待验证。
 
 本作以 [Deep Space](https://github.com/Eray114514/Deep-Space) 为基础开发，原作者 Eray114514。请保留 [上游许可](engine/LICENSE)、[第三方说明](engine/THIRD_PARTY_NOTICES.md) 与 licenses 目录。本地尘世级原型的外部发行权尚未确认。

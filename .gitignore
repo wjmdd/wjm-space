@@ -27,6 +27,7 @@
 /engine/wjm/*
 !/engine/wjm/*.js
 !/engine/wjm/tianheng.wjm
+!/engine/wjm/th07-surfaces.json
 !/runtime/
 /runtime/*
 !/runtime/*.mjs
@@ -73,4 +74,5 @@ node_modules/
 *.dll
 *.exe
 *.node
+*.asi
 *.pdb
