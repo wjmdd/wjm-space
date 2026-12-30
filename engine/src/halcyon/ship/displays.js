@@ -663,6 +663,8 @@ export function displayTexture(page, aspect = 1.5) {
   const hist = { speed: [], alt: [], load: [] };
   const draw = (state) => (PAGES[page] || systems)(g, W, H, state, hist);
   draw(IDLE);
+  // Every page starts with clear(), an opaque fill covering this canvas.
+  canvas.wjmOpaque = true;
   const texture = new THREE.CanvasTexture(canvas);
   texture.flipY = false;
   /* live pages: Ship redraws one display at a time from flight telemetry */
