@@ -75,9 +75,39 @@ struct StableStrings {
         return {};
     }
 };
-struct Opaque {
-    virtual ~Opaque()=default;
+// Numeric keys allow long-lived stream resources to cross the JS/native
+// boundary in one typed array. The registry does not own the resources.
+// JS keeps their original External objects live through each synchronous
+// call. A finalizer removes a key, and the counter never reuses an old ID.
+struct Opaque;
+struct ResourceKeys {
+    uint32_t next=1;
+    std::unordered_map<uint32_t,Opaque*> live;
 };
+inline const std::shared_ptr<ResourceKeys>& streamKeys(){
+    static thread_local const auto table=std::make_shared<ResourceKeys>();
+    return table;
+}
+struct Opaque {
+    std::shared_ptr<ResourceKeys> keys;
+    uint32_t key=0;
+    uint32_t streamKey(){
+        if(!key){
+            keys=streamKeys();
+            if(!keys->next)throw std::runtime_error("GPU stream IDs exhausted");
+            key=keys->next++;
+            keys->live.emplace(key,this);
+        }
+        return key;
+    }
+    virtual ~Opaque(){if(key)keys->live.erase(key);}
+};
+inline Opaque* streamResource(uint32_t id){
+    const auto& live=streamKeys()->live;
+    const auto found=live.find(id);
+    if(found==live.end())throw std::runtime_error("Expired GPU stream ID");
+    return found->second;
+}
 template<class T>struct Wrapped:Opaque {
     T ref;
     explicit Wrapped(T v):ref(std::move(v)){}

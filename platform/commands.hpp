@@ -103,7 +103,26 @@ inline Value execute(const CallbackInfo& a,unsigned op){
         case 64:{auto value=color(Obj(a[2]));pass.SetBlendConstant(&value);break;}
         case 65:pass.BeginOcclusionQuery(uint(a[2]));break;
         case 66:pass.EndOcclusionQuery();break;
-        case 67:{auto bundles=handles<RenderBundle>(Obj(a[2]));pass.ExecuteBundles(bundles.size(),bundles.data());break;}
+        case 67:{
+            if(a[2].IsTypedArray()){
+                if(a[2].As<Napi::TypedArray>().TypedArrayType()!=napi_uint32_array)
+                    throw std::runtime_error("Wrong bundle ID type");
+                const auto ids=a[2].As<Napi::Uint32Array>();
+                const auto n=uint(a[3]);
+                if(n>ids.ElementLength()||!a[4].IsArray()||n!=a[4].As<Array>().Length())
+                    throw std::runtime_error("Wrong bundle count");
+                std::vector<RenderBundle> bundles;bundles.reserve(n);
+                for(uint32_t i=0;i<n;++i){
+                    auto* r=dynamic_cast<Wrapped<RenderBundle>*>(streamResource(ids.Data()[i]));
+                    if(!r)throw std::runtime_error("Invalid render bundle ID");
+                    bundles.push_back(r->ref);
+                }
+                pass.ExecuteBundles(n,bundles.data());
+            }else{
+                auto bundles=handles<RenderBundle>(Obj(a[2]));pass.ExecuteBundles(bundles.size(),bundles.data());
+            }
+            break;
+        }
         case 68:pass.WriteTimestamp(handle<QuerySet>(a[2]),uint(a[3]));break;
         }
         return ok(env);

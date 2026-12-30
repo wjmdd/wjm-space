@@ -20,7 +20,13 @@ struct DrawStream {
         const auto n=refs.Length();
         if(n>left+1)throw std::runtime_error("Invalid draw references");
         table.resize(n);
-        for(uint32_t i=1;i<n;++i)table[i]=opaque(refs.Get(i));
+        if(known(args[6])){
+            if(!args[6].IsTypedArray()||args[6].As<Napi::TypedArray>().TypedArrayType()!=napi_uint32_array)
+                throw std::runtime_error("Wrong draw ID type");
+            const auto ids=args[6].As<Napi::Uint32Array>();
+            if(n>ids.ElementLength())throw std::runtime_error("Truncated draw IDs");
+            for(uint32_t i=1;i<n;++i)table[i]=streamResource(ids.Data()[i]);
+        }else for(uint32_t i=1;i<n;++i)table[i]=opaque(refs.Get(i));
     }
     const uint32_t* take(size_t n){
         if(n>left)throw std::runtime_error("Truncated draw command");
@@ -65,6 +71,29 @@ struct DrawStream {
         }
     }
 };
+inline Value computeStream(const CallbackInfo& args){
+    DrawStream s(args);
+    auto& pass=handle<ComputePassEncoder>(args[1]);
+    while(s.left){
+        const uint32_t op=*s.take(1);
+        switch(op){
+        case 70:pass.SetPipeline(s.read<ComputePipeline>(*s.take(1)));break;
+        case 71:{
+            const auto* a=s.take(3);
+            if(a[2]>256)throw std::runtime_error("Invalid compute offsets");
+            const auto* offsets=s.take(a[2]);
+            if(a[1])pass.SetBindGroup(a[0],s.read<BindGroup>(a[1]),a[2],offsets);
+            else pass.SetBindGroup(a[0],nullptr);
+            break;
+        }
+        case 72:{const auto* a=s.take(3);pass.DispatchWorkgroups(a[0],a[1],a[2]);break;}
+        case 73:{const auto* a=s.take(2);pass.DispatchWorkgroupsIndirect(s.read<Buffer>(a[0]),a[1]);break;}
+        default:throw std::runtime_error("Unknown compute packet");
+        }
+    }
+    if(boolean(args[5]))pass.End();
+    return ok(args.Env());
+}
 inline Value drawStream(const CallbackInfo& args){
     DrawStream stream(args);
     auto* p=dynamic_cast<Wrapped<RenderPassEncoder>*>(opaque(args[1]));

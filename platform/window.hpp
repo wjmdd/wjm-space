@@ -1,6 +1,8 @@
 #pragma once
 #include <windowsx.h>
 #include <Xinput.h>
+#include <psapi.h>
+#pragma comment(lib,"psapi.lib")
 #include <condition_variable>
 #include <shellapi.h>
 #include <wrl.h>
@@ -206,9 +208,12 @@ struct Window {
             RECT work{};SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
             const int mw=work.right-work.left,mh=work.bottom-work.top;
             RECT r{0,0,width>0?width:std::min(1920,int(.88*mw)),height>0?height:std::min(1080,int(.85*mh))};
-            AdjustWindowRectExForDpi(&r,style,FALSE,0,GetDpiForSystem());
+            // A hidden verification swap chain may be larger than the monitor.
+            // An overlapped window is constrained by the desktop tracking size.
+            const DWORD windowStyle=hidden?WS_POPUP:style;
+            AdjustWindowRectExForDpi(&r,windowStyle,FALSE,0,GetDpiForSystem());
             int sx=r.right-r.left,sy=r.bottom-r.top;
-            auto hWnd=CreateWindowExW(0,cls.lpszClassName,L"wjm-space  ·  Direct3D 12",style,work.left+(mw-sx)/2,work.top+(mh-sy)/2,
+            auto hWnd=CreateWindowExW(0,cls.lpszClassName,L"wjm-space  ·  Direct3D 12",windowStyle,work.left+(mw-sx)/2,work.top+(mh-sy)/2,
                 sx,sy,nullptr,nullptr,app,this);
             if(!hWnd){SetEvent(ready);return;}
             clientSize();
@@ -226,7 +231,21 @@ struct Window {
         if(WaitForSingleObject(ready,10000)!=WAIT_OBJECT_0||!hwnd)throw std::runtime_error("Cannot create Win32 game window");
         CloseHandle(ready);ready=nullptr;
     }
+    // Only the script/render thread needs deadline preference while terrain
+    // workers are busy. Leave the process, input thread and workers alone.
+    bool flightPriority=false;
+    void flight(bool enabled){
+        HANDLE thread=GetCurrentThread();
+        int previous=GetThreadPriority(thread);
+        if(enabled && !flightPriority && previous==THREAD_PRIORITY_NORMAL)
+            flightPriority=SetThreadPriority(thread,THREAD_PRIORITY_ABOVE_NORMAL)!=0;
+        if(!enabled && flightPriority){
+            if(previous==THREAD_PRIORITY_ABOVE_NORMAL)SetThreadPriority(thread,THREAD_PRIORITY_NORMAL);
+            flightPriority=false;
+        }
+    }
     void close(){
+        flight(false);
         quit=true;if(hwnd)PostMessage(hwnd,FINISH,0,0);
         if(events.joinable())events.join();
         hwnd=nullptr;
@@ -271,6 +290,25 @@ inline Value desktop(const CallbackInfo& a){
         case 7:if(!owner.hidden)MessageBoxW(owner.hwnd,wjm::wide(utf(a[1])).c_str(),L"wjm-space",MB_ICONERROR|MB_OK);break;
         case 8:owner.quit=true;break;
         case 9:PostMessage(owner.hwnd,Window::SHOW_TEST,0,0);break;
+        case 11:owner.flight(boolean(a[1]));break;
+        case 12:{
+            // Per-process private commit can be substantially higher than
+            // the working set. Query on demand, outside the presentation loop.
+            auto out=Object::New(env);
+            constexpr double mib=1024.*1024.;
+            PROCESS_MEMORY_COUNTERS_EX process{};
+            if(GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process),sizeof(process))){
+                out.Set("privateMiB",process.PrivateUsage/mib);
+                out.Set("residentMiB",process.WorkingSetSize/mib);
+            }
+            MEMORYSTATUSEX status{};
+            status.dwLength=sizeof(status);
+            if(GlobalMemoryStatusEx(&status)){
+                out.Set("commitFreeMiB",status.ullAvailPageFile/mib);
+                out.Set("ramFreeMiB",status.ullAvailPhys/mib);
+            }
+            return out;
+        }
         case 10:return Napi::Boolean::New(env,owner.hwnd&&IsWindowVisible(owner.hwnd)&&!IsIconic(owner.hwnd)&&GetForegroundWindow()==owner.hwnd);
         }
         return env.Undefined();
