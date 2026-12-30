@@ -14,6 +14,7 @@ struct Upscaler {
     FrameModes choice;
     unsigned lastPresented=1, currentFG=0;
     uint64_t evaluations=0,extraFrames=0,actuallyPresented=0,fgChecks=0;
+    uint64_t evaluationBudgetWarnings=0;
     unsigned badFrames=0;
     DXGI_FORMAT fgDepth=DXGI_FORMAT_R32_TYPELESS,fgUI=DXGI_FORMAT_B8G8R8A8_UNORM;
     void init(GPU& gpu){
@@ -45,8 +46,10 @@ struct Upscaler {
             opt.mode=preset[quality];
             opt.outputWidth=width;opt.outputHeight=height;
             opt.colorBuffersHDR=sl::eTrue;opt.useAutoExposure=sl::eTrue;
-            opt.performancePreset=sl::DLSSPreset::ePresetM;
-            opt.balancedPreset=opt.qualityPreset=opt.dlaaPreset=sl::DLSSPreset::ePresetK;
+            // Keep the SR network request fixed across DLAA and every
+            // scaling ratio. The driver may override these application hints.
+            opt.dlaaPreset=opt.qualityPreset=opt.balancedPreset=opt.performancePreset=
+                opt.ultraPerformancePreset=opt.ultraQualityPreset=sl::DLSSPreset::ePresetM;
             sl::DLSSOptimalSettings settings{};
             if(quality){
                 if(!slCheck(slDLSSGetOptimalSettings(opt,settings),"DLSS recommended resolution")||
@@ -56,7 +59,7 @@ struct Upscaler {
             if(!quality)opt.mode=sl::DLSSMode::eOff;
             if(!slCheck(slDLSSSetOptions(vp,opt),"DLSS mode")){quality=0;inputW=width;inputH=height;}
         }
-        trace("DLSS mode %d : %ux%u -> %ux%u",quality,inputW,inputH,width,height);
+        trace("DLSS mode %d : %ux%u -> %ux%u, requested SR preset %s",quality,inputW,inputH,width,height,quality?"M":"off");
     }
     bool fgEnoughPixels()const{return std::min(outputW,outputH)>=state.minWidthOrHeight;}
     void setFrameGeneration(unsigned requested){
@@ -114,7 +117,14 @@ struct Upscaler {
         if(!slCheck(slSetTagForFrame(*token,vp,tags,quality?4:2,cmd),"scene resources")){failed=true;return false;}
         if(!quality)return false;
         const sl::BaseStructure* inputs[]={&vp};
-        if(!slCheck(slEvaluateFeature(sl::kFeatureDLSS,*token,inputs,1,cmd),"DLSS evaluate")){
+        const auto resultCode=slEvaluateFeature(sl::kFeatureDLSS,*token,inputs,1,cmd);
+        // Streamline 2.14.16 slEvaluateFeatureInternal checks its budget
+        // after a successful evaluate. The output was written. Treating
+        // this warning as a failure drops all future depth and motion tags.
+        if(resultCode==sl::Result::eWarnOutOfVRAM){
+            if(++evaluationBudgetWarnings==1 || evaluationBudgetWarnings%300==0)
+                trace("[Streamline] DLSS evaluate completed over VRAM budget (%llu warnings)",evaluationBudgetWarnings);
+        }else if(!slCheck(resultCode,"DLSS evaluate")){
             failed=true;return false;
         }
         ++evaluations;

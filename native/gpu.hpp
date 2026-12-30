@@ -278,12 +278,17 @@ struct GPU {
         im.set(cmd(),PSREAD);
         return offset;
     }
-    void uploadUI(Image& im,DXGI_FORMAT format=DXGI_FORMAT_B8G8R8A8_UNORM){
+    void uploadUI(Image& im,DXGI_FORMAT format=DXGI_FORMAT_B8G8R8A8_UNORM,
+                  const D3D12_BOX* boxes=nullptr,UINT count=0){
         im.set(cmd(),TOCOPY);
         D3D12_TEXTURE_COPY_LOCATION to{im.res.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         D3D12_TEXTURE_COPY_LOCATION from{active().ui.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
         from.PlacedFootprint.Footprint={format,width,height,1,uiStride};
-        list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        if(!count)list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        else for(UINT i=0;i<count;++i){
+            const auto& box=boxes[i];
+            list->CopyTextureRegion(&to,box.left,box.top,0,&from,&box);
+        }
         im.set(cmd(),SRVREAD);
     }
     void rect(UINT w,UINT h){
@@ -302,6 +307,24 @@ struct GPU {
     }
     void writeCapture(IWICImagingFactory* wic,Res r,const std::wstring& file){
         flush();
+        // Offline footage: exact post-composite RGBA samples for the encoder.
+        // D3D12 row padding must never become part of the next scanline.
+        if(file.ends_with(L".rgba")){
+            BYTE* bytes=nullptr;
+            DX(r->Map(0,nullptr,(void**)&bytes));
+            HANDLE out=CreateFileW(file.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            bool ok=out!=INVALID_HANDLE_VALUE;
+            const UINT rows=uiStride==width*4?height:1;
+            const DWORD size=rows*width*4;
+            for(UINT y=0;ok&&y<height;y+=rows){
+                DWORD written=0;
+                ok=WriteFile(out,bytes+size_t(y)*uiStride,size,&written,nullptr)&&written==size;
+            }
+            if(out!=INVALID_HANDLE_VALUE)CloseHandle(out);
+            r->Unmap(0,nullptr);
+            if(!ok)throw std::runtime_error("Cannot write movie frame");
+            return;
+        }
         ComPtr<IWICStream> stream;DX(wic->CreateStream(&stream));
         DX(stream->InitializeFromFilename(file.c_str(),GENERIC_WRITE));
         ComPtr<IWICBitmapEncoder> enc;DX(wic->CreateEncoder(GUID_ContainerFormatPng,nullptr,&enc));
